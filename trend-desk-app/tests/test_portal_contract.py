@@ -33,9 +33,11 @@ def test_portal_and_legacy_projects_are_served():
             "/bridge-blocker/",
             "/health/",
             "/kids/",
+            "/sensory-vocabulary-lab/",
         ):
             response = client.get(path)
             assert response.status_code == 200, path
+        assert 'href="sensory-vocabulary-lab/"' in home.text
 
 
 def test_manifest_and_mounted_trend_desk_contract():
@@ -51,6 +53,45 @@ def test_manifest_and_mounted_trend_desk_contract():
         assert health.status_code == 200
         assert health.json() == {"ok": True}
         assert client.get("/trend-desk/api/batches").status_code == 401
+
+
+def test_sensory_vocabulary_lab_mount_and_ai_builder_models():
+    with TestClient(app) as client:
+        home = client.get("/sensory-vocabulary-lab/")
+        assert home.status_code == 200
+        assert "词汇感官实验室" in home.text
+        assert client.get("/sensory-vocabulary-lab/app.js").status_code == 200
+        assert client.get("/sensory-vocabulary-lab/styles.css").status_code == 200
+        assert (
+            client.get(
+                "/sensory-vocabulary-lab/assets/illustrations/pour.png"
+            ).status_code
+            == 200
+        )
+
+        health = client.get("/sensory-vocabulary-lab/api/health")
+        assert health.status_code == 200
+        assert health.json() == {
+            "status": "ok",
+            "mode": "live",
+            "provider": "ai_builder",
+            "credentialSource": "AI_BUILDER_TOKEN",
+            "textModel": "gpt-5",
+            "imageModel": "gpt-image-1.5",
+            "styleVersion": "sensory-ink-v1",
+        }
+
+        demo = client.get("/sensory-vocabulary-lab/api/demo")
+        assert demo.status_code == 200
+        assert [item["word"] for item in demo.json()["words"]] == [
+            "pour",
+            "individual",
+            "transfer",
+        ]
+
+        bad_plan = client.post("/sensory-vocabulary-lab/api/plan", json={})
+        assert bad_plan.status_code == 400
+        assert bad_plan.json()["error"]["code"] == "invalid_words"
 
 
 def test_mounted_login_and_automation_key_contract(monkeypatch):

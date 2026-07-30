@@ -21,6 +21,10 @@ COPY trend-desk-app/backend ./backend
 COPY trend-desk-app/prompts ./prompts
 COPY --from=frontend-build /build/frontend/dist ./frontend/dist
 
+WORKDIR /app/sensory-vocabulary-lab
+COPY sensory-vocabulary-lab ./
+RUN mkdir -p assets/generated
+
 WORKDIR /app/portal
 COPY index.html ./
 COPY deployment-manifest.json ./
