@@ -24,6 +24,7 @@ jobs:
         shell: bash
         run: |
           corepack enable
+          corepack prepare pnpm@11.5.0 --activate
           pnpm --dir trend-desk-app/frontend install --frozen-lockfile
           pnpm --dir trend-desk-app/frontend exec tsc -b
           pnpm --dir trend-desk-app/frontend exec vite build --base=/trend-desk/
