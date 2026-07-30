@@ -23,6 +23,7 @@ COPY --from=frontend-build /build/frontend/dist ./frontend/dist
 
 WORKDIR /app/portal
 COPY index.html ./
+COPY deployment-manifest.json ./
 COPY bracelet ./bracelet
 COPY bridge-blocker ./bridge-blocker
 COPY cindyzhang ./cindyzhang

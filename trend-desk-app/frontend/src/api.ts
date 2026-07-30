@@ -217,6 +217,12 @@ export interface DisciplineCandidate {
   strength?: number; strength_change?: string | null; amount_yi?: number;
   float_market_cap_yi?: number; aum_yi?: number;
   right_side_days?: number; capacity_reason?: string;
+  selection_rank?: number; selected_rank?: number; replaced_by?: string;
+  capacity_limit?: number; allocation_budget?: number; theoretical_lots?: number;
+  executable_lots?: number; executable_shares?: number; one_lot_cost?: number;
+  budget_shortfall_to_one_lot?: number; estimated_gross?: number;
+  estimated_fee?: number | null; estimated_cash_required?: number | null;
+  fee_configured?: boolean;
   sector?: string | null; sector_temperature?: string | null;
   evidence?: DisciplineEvidence[]; failed_rules?: DisciplineEvidence[];
 }
@@ -259,9 +265,73 @@ export interface DisciplineReview {
   violations: Record<string, unknown>[]; data_issues: string[]; metrics: Record<string, number>;
 }
 export interface BrokerImportPreview {
-  import_id: number; plan_id: string; filename: string; status: string;
+  import_id: number; plan_id: string | null; batch_id?: string | null; filename: string; status: string;
   field_mapping: Record<string, string>; parsed_rows: Record<string, unknown>[];
   anomaly_rows: Record<string, unknown>[];
+}
+
+export interface ExecutionOcrJob {
+  job_id: string;
+  status: "running" | "done" | "error";
+  total: number;
+  result?: BrokerImportPreview;
+  error_code?: string;
+  error?: string;
+}
+
+export interface LedgerStatus {
+  trade_date: string | null;
+  snapshot: null | {
+    snapshot_id: number; trade_date: string; nav: number; cash: number;
+    market_value: number; source: string; reconciliation_status: string;
+  };
+  confirmation: null | {
+    confirmation_id: number; trade_date: string; status: string; source: string;
+  };
+  positions: { code: string; name: string; asset_type: string; shares: number; avg_cost: number; as_of_date: string }[];
+  fee_schedule: {
+    commission_rate: number; minimum_commission: number; transfer_fee_rate: number;
+    etf_commission_rate: number | null; etf_minimum_commission: number | null;
+    stamp_duty_rate: number; safety_multiplier: number; configured: boolean;
+  };
+  ready_for_roll_forward: boolean;
+}
+
+export interface AutomationStatus {
+  enabled: boolean; shadow_mode: boolean; timezone: string;
+  reminder_time: string; finalize_time: string; late_deadline: string;
+  shadow_verified_days: number; shadow_ready_for_live: boolean;
+  database: { backend: string; persistent: boolean; revision: string | null };
+  email: { configured: boolean; sender: string; recipient: string; provider: string };
+  readiness?: {
+    trade_date: string; ready: boolean; human_action_required: boolean;
+    blockers: { code: string; message: string; action: string; human_required: boolean }[];
+    collection_blockers?: { code: string; message: string; action: string; human_required: boolean }[];
+    human_blockers?: { code: string; message: string; action: string; human_required: boolean }[];
+    collection_summary: {
+      status: string; source_mode?: string; warm_to_hot_stock: number;
+      warm_to_hot_etf: number; warm_to_hot_total: number;
+    };
+    account_snapshot_id: number | null; fee_configured: boolean;
+  };
+  collection?: {
+    dataset_id?: string | null; status: string; source_mode?: string;
+    warm_to_hot_stock?: number; warm_to_hot_etf?: number; warm_to_hot_total?: number;
+    attempt_count: number; next_retry_at: string | null;
+    error_code: string | null; error_message: string | null; source_status: Record<string, unknown>;
+  };
+  scheduler?: {
+    scheduler_key: string; enabled: boolean; recorded_enabled: boolean | null;
+    window_state: string; heartbeat_threshold_seconds: number;
+    heartbeat_age_seconds: number | null; boot_age_seconds: number | null;
+    heartbeat_fresh: boolean; fresh_boot: boolean; primary_healthy: boolean;
+    last_tick_at: string | null; last_trade_date: string | null;
+    last_result: string | null; last_reason: string | null;
+    last_dataset_status: string | null; last_attempt_at: string | null;
+    next_due_at: string | null; last_trigger: string | null; last_error: string | null;
+  };
+  latest_run: Record<string, unknown> | null;
+  latest_email: Record<string, unknown> | null;
 }
 
 export interface DisciplineRules {
@@ -398,6 +468,34 @@ export async function previewBrokerImport(planId: string, file: File): Promise<B
 }
 export const confirmBrokerImport = (importId: number) =>
   jsonPost<{ import: BrokerImportPreview; executions: Record<string, unknown>[] }>(`/api/discipline/broker/import/${importId}/confirm`, {});
+export async function previewExecutionScreenshots(
+  tradeDate: string, files: File[], backend?: string,
+): Promise<ExecutionOcrJob> {
+  const body = new FormData(); body.append("trade_date", tradeDate);
+  if (backend) body.append("backend", backend);
+  files.forEach(file => body.append("files", file));
+  return req<ExecutionOcrJob>("/api/discipline/executions/ocr/preview", { method: "POST", body });
+}
+export const getExecutionOcrStatus = (jobId: string) =>
+  req<ExecutionOcrJob>(`/api/discipline/executions/ocr/status?job_id=${encodeURIComponent(jobId)}`);
+export const confirmExecutionOcr = (batchId: string, acceptValidRowsOnly: boolean) =>
+  jsonPost<{ import: BrokerImportPreview; executions: Record<string, unknown>[] }>(
+    `/api/discipline/executions/ocr/${batchId}/confirm`,
+    { confirmed: true, accept_valid_rows_only: acceptValidRowsOnly },
+  );
+export const confirmNoExecution = (tradeDate: string) =>
+  jsonPost<Record<string, unknown>>(`/api/discipline/trading-days/${tradeDate}/no-execution`, { confirmed: true });
+export const getLedgerStatus = (tradeDate?: string) =>
+  req<LedgerStatus>(`/api/discipline/ledger/status${tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : ""}`);
+export const rollForwardLedger = (tradeDate: string) =>
+  jsonPost<Record<string, unknown>>(`/api/discipline/ledger/${tradeDate}/roll-forward`, {});
+export const updateFeeSchedule = (payload: LedgerStatus["fee_schedule"]) =>
+  jsonPost<LedgerStatus["fee_schedule"]>("/api/discipline/ledger/fee-schedule", payload);
+export const getAutomationStatus = () => req<AutomationStatus>("/api/automation/status");
+export const runAutomationNow = (stage = "finalize") =>
+  jsonPost<Record<string, unknown>>("/api/automation/run-now", { stage });
+export const sendAutomationTestEmail = () =>
+  jsonPost<Record<string, unknown>>("/api/automation/send-test", {});
 
 export const getBatches = () => req<BatchSummary[]>(`/api/batches`);
 
