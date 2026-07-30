@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from backend.app import app as trend_desk_app
+from backend.sensory_vocab_app import app as sensory_vocab_app
 
 
 @asynccontextmanager
@@ -19,6 +20,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Cindy's Space", lifespan=lifespan)
 app.mount("/trend-desk", trend_desk_app)
+app.mount("/sensory-vocabulary-lab", sensory_vocab_app)
 app.mount(
     "/",
     StaticFiles(
