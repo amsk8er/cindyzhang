@@ -11,11 +11,15 @@ from fastapi.testclient import TestClient
 
 PORTAL_ROOT = Path(__file__).resolve().parents[2]
 TEMP_ROOT = Path(tempfile.mkdtemp(prefix="cindy-portal-contract-"))
+VOCAB_ACCESS_KEY = "vocab-contract-access-key-24"
 os.environ["TREND_DESK_PORTAL_DIR"] = str(PORTAL_ROOT)
 os.environ["TREND_DESK_DB_PATH"] = str(TEMP_ROOT / "trend-desk.db")
 os.environ["TREND_DESK_DATA_DIR"] = str(TEMP_ROOT / "data")
 os.environ["TREND_DAILY_SCHEDULER_ENABLED"] = "false"
 os.environ["AI_BUILDER_TOKEN"] = "contract-provider-token"
+os.environ["SENSORY_VOCAB_ACCESS_KEY_SHA256"] = hashlib.sha256(
+    VOCAB_ACCESS_KEY.encode()
+).hexdigest()
 
 from backend import config  # noqa: E402
 from backend.portal_app import app  # noqa: E402
@@ -56,7 +60,7 @@ def test_manifest_and_mounted_trend_desk_contract():
 
 
 def test_sensory_vocabulary_lab_mount_and_ai_builder_models():
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         home = client.get("/sensory-vocabulary-lab/")
         assert home.status_code == 200
         assert "词汇感官实验室" in home.text
@@ -79,8 +83,16 @@ def test_sensory_vocabulary_lab_mount_and_ai_builder_models():
             "textModel": "gpt-5",
             "imageModel": "gpt-image-1.5",
             "styleVersion": "sensory-ink-v1",
+            "persistentLibrary": True,
+            "libraryReady": True,
+            "accessConfigured": True,
         }
 
+        assert client.get("/sensory-vocabulary-lab/api/demo").status_code == 401
+        assert client.post(
+            "/sensory-vocabulary-lab/api/access",
+            json={"key": VOCAB_ACCESS_KEY},
+        ).status_code == 200
         demo = client.get("/sensory-vocabulary-lab/api/demo")
         assert demo.status_code == 200
         assert [item["word"] for item in demo.json()["words"]] == [
