@@ -17,3 +17,9 @@ AI Builder 服务名保持 `cindyzhang`，容器监听平台注入的 `PORT`；�
 词汇感官实验室通过平台自动注入的 `AI_BUILDER_TOKEN` 调用 AI Builder
 OpenAI 兼容接口，默认使用 `gpt-5` 规划词义、`gpt-image-1.5` 生成手绘图。
 模型、API 地址和凭证仍可由该项目定义的 `VOCAB_*` 环境变量显式覆盖。
+
+公开词汇工具使用独立的固定访问密钥。部署时只配置至少 24 位随机密钥的
+SHA-256 摘要 `SENSORY_VOCAB_ACCESS_KEY_SHA256`，不要提交或传递明文。通过验证后
+服务端签发 7 天 HttpOnly Cookie。共享词包、按“规范化单词 + 学习级别”复用的
+词条，以及压缩 WebP 图片，均写入现有 `DATABASE_URL` 对应 PostgreSQL 的隔离
+`vocab_*` 表；启动时只幂等创建这些新增表，不修改 Trend Desk 既有 schema。
