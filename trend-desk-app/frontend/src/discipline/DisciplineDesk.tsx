@@ -191,6 +191,11 @@ function TradingDesk({
 }) {
   const qc = useQueryClient();
   const [budget, setBudget] = useState("5.00");
+  useEffect(() => {
+    if (dataset?.status !== "awaiting_budget" || !dataset.estimated_cost) return;
+    const minimum = Math.ceil(dataset.estimated_cost * 100) / 100;
+    setBudget(current => Number(current) + 1e-9 >= minimum ? current : minimum.toFixed(2));
+  }, [dataset?.status, dataset?.estimated_cost]);
   const approve = useMutation({
     mutationFn: () => approveDisciplineBudget(dataset!.trade_date, Number(budget)),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["discipline-data-today"] }),
@@ -265,7 +270,7 @@ function TradingDesk({
       <div><b>数据采集阻塞</b><span>{dataset.error_message ?? "本次采集预计费用超过自动额度，需要人工批准。"}</span></div>
       {dataset?.status === "awaiting_budget" && <>
         <input aria-label="数据费用额度" className="desk-input mono" value={budget} onChange={e => setBudget(e.target.value)} />
-        <button className="desk-button orange" disabled={approve.isPending} onClick={() => approve.mutate()}>批准额度</button>
+        <button className="desk-button orange" disabled={approve.isPending} onClick={() => approve.mutate()}>批准并采集</button>
       </>}
     </div>}
     {approve.isError && <ErrorLine error={approve.error as Error} />}

@@ -102,6 +102,9 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
                 continue
             fact = fact_by_bare.get(_bare(row.code))
             sector = snap_by_tm.get(row.industry_tm_id) if row.industry_tm_id else None
+            embedded_sector_temperature = (
+                (row.raw_payload or {}).get("industryTrendTemperatureCurr")
+            )
             asset_type = "etf" if membership_type == "warm_to_hot_etf" else "stock"
             candidates.append({
                 "code": row.code, "name": row.name, "asset_type": asset_type,
@@ -110,7 +113,12 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
                 "temperature_curr": row.temperature_curr,
                 "phase": row.phase,
                 "sector": row.industry_name,
-                "sector_temperature": sector.temperature_curr if sector else None,
+                # minimum-fields-v2 直接随个股购买所属行业温度；旧数据集仍回退行业快照。
+                "sector_temperature": (
+                    embedded_sector_temperature
+                    if embedded_sector_temperature is not None
+                    else (sector.temperature_curr if sector else None)
+                ),
                 "float_market_cap_yi": fact.float_market_cap_yi if fact else None,
                 "aum_yi": fact.fund_size_yi if fact else None,
                 "amount_yi": fact.amount_yi if fact else None,
