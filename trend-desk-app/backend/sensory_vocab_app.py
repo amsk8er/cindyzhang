@@ -55,6 +55,7 @@ app = FastAPI(
 )
 app.state.store_ready = False
 app.state.store_error = None
+SCENE_PROMPT_VERSION = "scene-director-v2"
 
 
 def initialize_store() -> None:
@@ -294,7 +295,7 @@ def create_shared_pack(words: list[str], level: str) -> dict[str, Any]:
                             word_payload,
                             level,
                             planner_model=vocab.text_model(),
-                            prompt_version="scene-director-v1",
+                            prompt_version=SCENE_PROMPT_VERSION,
                         )
                         generated.append(str(word_payload.get("word") or ""))
                 try:
@@ -566,7 +567,7 @@ def regenerate_entry(entry_id: str) -> dict[str, Any]:
         }
         entry.display_word = str(next_word.get("word") or word)
         entry.planner_model = vocab.text_model()
-        entry.prompt_version = "scene-director-v1"
+        entry.prompt_version = SCENE_PROMPT_VERSION
         entry.revision += 1
         entry.updated_at = store.utcnow()
         session.add(entry)

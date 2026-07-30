@@ -22,6 +22,7 @@ os.environ["SENSORY_VOCAB_ACCESS_KEY_SHA256"] = hashlib.sha256(
 ).hexdigest()
 
 from backend import config, schema  # noqa: E402
+from backend import sensory_vocab_app as vocab_app  # noqa: E402
 from backend.portal_app import app  # noqa: E402
 
 
@@ -86,7 +87,7 @@ def test_sensory_vocabulary_lab_mount_and_ai_builder_models():
             "credentialSource": "AI_BUILDER_TOKEN",
             "textModel": "gpt-5",
             "imageModel": "gpt-image-1.5",
-            "styleVersion": "sensory-ink-v1",
+            "styleVersion": "embodied-deadpan-v2",
             "persistentLibrary": True,
             "libraryReady": True,
             "accessConfigured": True,
@@ -108,6 +109,24 @@ def test_sensory_vocabulary_lab_mount_and_ai_builder_models():
         bad_plan = client.post("/sensory-vocabulary-lab/api/plan", json={})
         assert bad_plan.status_code == 400
         assert bad_plan.json()["error"]["code"] == "invalid_words"
+
+
+def test_sensory_vocabulary_lab_uses_embodied_deadpan_prompt_v2():
+    instructions = vocab_app.vocab.planner_instructions("PET")
+    style = vocab_app.vocab.load_style_prompt()
+    assert "漫画感”是一种选场景的思维方式" in instructions
+    assert "最好笑、最戏剧化" in instructions
+    assert "语义闸门" in instructions
+    assert "天空中一只翻扣的巨盆" in instructions
+    assert "杯子、碗、接收者或惊慌的人" in instructions
+    assert "如果普通现实场景本身就是最快答案，不要强造荒诞" in instructions
+    assert "at most one surreal premise" in style
+    assert "do not manufacture comedy through screaming faces" in style
+    assert "do not exaggerate merely to look comic" in style
+    assert "the far side" not in style.lower()
+    assert "gary larson" not in style.lower()
+    assert vocab_app.SCENE_PROMPT_VERSION == "scene-director-v2"
+    assert vocab_app.vocab.STYLE_VERSION == "embodied-deadpan-v2"
 
 
 def test_mounted_login_and_automation_key_contract(monkeypatch):
