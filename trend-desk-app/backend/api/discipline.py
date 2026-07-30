@@ -97,7 +97,20 @@ def data_today_check():
 def data_budget_approval(trade_date: str, amount: float = Body(..., embed=True)):
     try:
         with Session(engine) as s:
-            return approve_budget(s, trade_date=trade_date, amount=amount)
+            approved = approve_budget(s, trade_date=trade_date, amount=amount)
+        # “批准额度”就是对本次付费请求的明确授权；当日立即续跑，避免在
+        # 20:00 后只改成 pending 却再也等不到调度。历史日期绝不拿当前数据补采。
+        if trade_date != china_trade_date():
+            return approved
+        trend = TrendAnimalsClient(); tushare = TushareProbeClient()
+        try:
+            with Session(engine) as s:
+                return run_daily_collection(
+                    s, trend_client=trend, tushare_client=tushare,
+                    trade_date=trade_date, trigger="budget_approval", manual=True,
+                )
+        finally:
+            trend.close(); tushare.close()
     except Exception as exc:
         _http_error(exc)
 

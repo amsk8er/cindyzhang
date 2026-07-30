@@ -22,7 +22,9 @@ from backend.trend_animals.billing import (
     component_pricing, endpoint_fixed_cost, ensure_budget,
     estimate_component_cost, estimate_snapshot_cost,
 )
-from backend.trend_animals.errors import TrendAnimalsError, redact_secret
+from backend.trend_animals.errors import (
+    BudgetConfirmationRequired, TrendAnimalsError, redact_secret,
+)
 from backend.trend_animals.service import ledger_delta, ledger_mark, require_asset_date
 
 CHINA_TZ = ZoneInfo(config.TREND_DAILY_TIMEZONE)
@@ -30,19 +32,27 @@ READY_STATES = {"ready", "ready_degraded"}
 RETRY_STATES = {"pending", "checking", "waiting_retry", "fetching", "failed"}
 COMBOS = {"温转热(A股)": "warm_to_hot_stock", "温转热(ETF基金个股)": "warm_to_hot_etf"}
 COUNT_FIELDS = ["tmId", "tickerName", "asOfDate", "constituentCount"]
-BASE_FIELDS = [
-    "tmId", "tickerName", "tickerSymbol", "asset", "asOfDate",
-    "industryTmId", "industryName", "marketCap", "amount1d",
+IDENTITY_FIELDS = ["tmId", "tickerName", "tickerSymbol", "asset", "asOfDate"]
+CANDIDATE_TREND_FIELDS = [
     "trendTemperatureCurr", "trendTemperaturePrev",
     "daysSinceTrendEntry", "trendPhaseCurr", "trendStrengthLocalCurr",
-    "trendStrengthLocalChange", "stopwinFlagByDangerSignal",
-    "stopwinFlagByBoilingTemperature", "stopwinFlagByPopChampagne",
+    "trendStrengthLocalChange",
 ]
-VOLATILITY_ALIASES = (
-    "stopwinFlagByVolatilityExpansion",
-    "stopwinFlagByVolatilityAmplification",
-    "stopwinFlagByVolatilitySignal",
-)
+CANDIDATE_FIELDS = [*IDENTITY_FIELDS, *CANDIDATE_TREND_FIELDS]
+STOCK_INDUSTRY_FIELDS = [
+    *IDENTITY_FIELDS, "industryTmId", "industryName",
+    "industryTrendTemperatureCurr",
+]
+HOLDING_EXIT_FIELDS = [
+    *IDENTITY_FIELDS, "stopwinFlagByDangerSignal", "stopwinFlagByPopChampagne",
+]
+HOLDING_ONLY_FIELDS = [
+    *CANDIDATE_FIELDS,
+    "stopwinFlagByDangerSignal", "stopwinFlagByPopChampagne",
+]
+MARKET_FIELDS = [
+    *IDENTITY_FIELDS, "trendTemperatureCurr", "stopwinFlagByDangerSignal",
+]
 _RUN_LOCK = threading.Lock()
 
 
@@ -174,51 +184,160 @@ def _find_combos(rows: list[dict], trade_date: str) -> dict[str, dict]:
     return found
 
 
-def _volatility_field(billing: list[dict]) -> str | None:
-    available = {str(row.get("columnName")) for row in billing if row.get("columnName")}
-    return next((name for name in VOLATILITY_ALIASES if name in available), None)
+def _daily_cost_estimate(
+    *, docs: list[dict], billing: list[dict],
+    component_counts: dict[str, int],
+    snapshot_batches: list[tuple[str, list[str], int]],
+) -> dict:
+    """按实际 API 请求逐批估价，避免跨请求错误共享阶梯折扣。"""
+    fixed_search = endpoint_fixed_cost(docs, "searchTicker")
+    count_snapshot = estimate_snapshot_cost(COUNT_FIELDS, len(COMBOS), billing)
+    base, normal_row, combo_row = component_pricing(docs)
+    component_cost = sum(
+        estimate_component_cost(
+            count, combo=True, base_cost=base, normal_row_cost=normal_row,
+            combo_row_cost=combo_row,
+        )
+        for count in component_counts.values()
+    )
+    snapshot_costs = {
+        label: estimate_snapshot_cost(fields, row_count, billing)
+        for label, fields, row_count in snapshot_batches
+        if row_count
+    }
+    breakdown = {
+        "search": fixed_search,
+        "count_snapshot": count_snapshot,
+        "components": component_cost,
+        **snapshot_costs,
+    }
+    return {
+        "estimated_cost": round(sum(breakdown.values()), 6),
+        "estimate_breakdown": breakdown,
+    }
+
+
+def _validate_direct_components(
+    *, combo_name: str, rows: list[dict], trade_date: str,
+) -> None:
+    expected_asset = "A股" if COMBOS[combo_name] == "warm_to_hot_stock" else "ETF基金"
+    invalid = [
+        {
+            "tmId": row.get("tmId"),
+            "asset": row.get("asset"),
+            "tickerSymbol": row.get("tickerSymbol"),
+        }
+        for row in rows
+        if row.get("tmId") is None
+        or row.get("tickerSymbol") is None
+        or row.get("asset") != expected_asset
+    ]
+    if invalid:
+        raise TrendAnimalsError(
+            "nested_components_require_expansion",
+            f"{combo_name} 直接成分含非基础品种，已停止以避免 all_basic=1 扩展计费：{invalid}",
+        )
+    if any(row.get("asOfDate") != trade_date for row in rows):
+        raise TrendAnimalsError("data_stale", f"{combo_name} 成分包含非 {trade_date} 数据")
+    tm_ids = [int(row["tmId"]) for row in rows]
+    if len(tm_ids) != len(set(tm_ids)):
+        raise TrendAnimalsError("api_contract_error", f"{combo_name} 成分返回重复 tmId")
+
+
+def _fetch_snapshot_batch(
+    client, *, tm_ids: list[int], fields: list[str],
+    trade_date: str, label: str,
+) -> list[dict]:
+    if not tm_ids:
+        return []
+    rows = client.get_snapshot(tm_ids, fields)
+    if not isinstance(rows, list):
+        raise TrendAnimalsError("api_contract_error", f"{label}快照 data 不是数组")
+    by_tm = {int(row["tmId"]): row for row in rows if row.get("tmId") is not None}
+    missing = sorted(set(tm_ids) - set(by_tm))
+    if missing:
+        raise TrendAnimalsError("missing_required_fields", f"{label}快照缺少 tmId：{missing}")
+    if len(by_tm) != len(rows):
+        raise TrendAnimalsError("api_contract_error", f"{label}快照存在缺失或重复 tmId")
+    if any(row.get("asOfDate") != trade_date for row in rows):
+        raise TrendAnimalsError("data_stale", f"{label}快照包含非 {trade_date} 数据")
+    return rows
 
 
 def _collect_trend(client, *, trade_date: str, approved_budget: float) -> dict:
     before = ledger_mark(client)
     docs = client.get_api_doc_intro()
+    change_log_available = True
+    try:
+        client.get_change_log()
+    except TrendAnimalsError:
+        change_log_available = False
+    billing = client.get_snapshot_billing()
     statuses = client.get_update_status()
     market_status = require_asset_date(statuses, "A股", trade_date)
     require_asset_date(statuses, "ETF基金", trade_date)
-    billing = client.get_snapshot_billing()
-    volatility_field = _volatility_field(billing)
-    fields = [*BASE_FIELDS, *([volatility_field] if volatility_field else [])]
 
     combos = _find_combos(client.search_ticker("温转热"), trade_date)
     combo_ids = [int(combos[name]["tmId"]) for name in COMBOS]
     count_rows = client.get_snapshot(combo_ids, COUNT_FIELDS)
-    counts_by_tm = {int(row["tmId"]): int(row.get("constituentCount") or 0)
-                    for row in count_rows if row.get("tmId") is not None}
-    counts = {name: counts_by_tm.get(int(combo["tmId"]), 0) for name, combo in combos.items()}
-    favorites = [row for row in client.get_favorites_ticker("持仓")
-                 if row.get("asset") in {"A股", "ETF基金"}]
+    count_rows_by_tm = {
+        int(row["tmId"]): row for row in count_rows if row.get("tmId") is not None
+    }
+    counts: dict[str, int] = {}
+    for name, combo in combos.items():
+        tm_id = int(combo["tmId"])
+        count_row = count_rows_by_tm.get(tm_id)
+        count = count_row.get("constituentCount") if count_row else None
+        if not isinstance(count, (int, float)) or int(count) < 0:
+            raise TrendAnimalsError(
+                "api_contract_error", f"组合 {name} 缺少有效 constituentCount")
+        counts[name] = int(count)
+    eligible_favorites = [
+        row for row in client.get_favorites_ticker("持仓")
+        if row.get("asset") in {"A股", "ETF基金"}
+    ]
+    if any(row.get("tmId") is None for row in eligible_favorites):
+        raise TrendAnimalsError("missing_required_fields", "持仓收藏夹存在缺少 tmId 的行")
+    favorites_by_tm = {
+        int(row["tmId"]): row
+        for row in eligible_favorites
+    }
+    favorites = list(favorites_by_tm.values())
     if any(row.get("asOfDate") != trade_date for row in favorites):
         raise TrendAnimalsError("data_stale", "持仓收藏夹尚未全部更新到当日")
 
-    base, normal_row, combo_row = component_pricing(docs)
-    component_cost = sum(estimate_component_cost(
-        count, combo=True, base_cost=base, normal_row_cost=normal_row,
-        combo_row_cost=combo_row) for count in counts.values())
-    worst_rows = min(300, sum(counts.values()) + len(favorites) + sum(counts.values()) + 1)
-    estimated = round(
-        endpoint_fixed_cost(docs, "searchTicker")
-        + estimate_snapshot_cost(COUNT_FIELDS, len(combo_ids), billing)
-        + component_cost + estimate_snapshot_cost(fields, worst_rows, billing), 6)
-    ensure_budget(estimated, approved_budget)
+    preflight = _daily_cost_estimate(
+        docs=docs,
+        billing=billing,
+        component_counts=counts,
+        snapshot_batches=[
+            ("candidate_core", CANDIDATE_FIELDS, sum(counts.values())),
+            ("stock_industry", STOCK_INDUSTRY_FIELDS,
+             counts.get("温转热(A股)", 0)),
+            # 展开前按“持仓均不与候选重合”估算，宁可略高也不漏掉退出字段。
+            ("holding_only", HOLDING_ONLY_FIELDS, len(favorites)),
+            ("market", MARKET_FIELDS, 1),
+        ],
+    )
+    ensure_budget(preflight["estimated_cost"], approved_budget)
 
     components: dict[str, list[dict]] = {}
     memberships: list[dict] = []
+    component_count_warnings: list[dict] = []
     for name, combo in combos.items():
-        rows = client.get_components(int(combo["tmId"]), all_basic=True)
+        # 温转热榜单预期直接返回基础品种；不用 all_basic=1，防止递归展开产生隐性行费。
+        rows = client.get_components(int(combo["tmId"]), all_basic=False)
+        if not isinstance(rows, list):
+            raise TrendAnimalsError("api_contract_error", f"{name} 成分 data 不是数组")
         if counts[name] and not rows:
             raise TrendAnimalsError("missing_required_fields", f"{name} 返回空成分")
-        if any(row.get("tmId") is None or row.get("asOfDate") != trade_date for row in rows):
-            raise TrendAnimalsError("data_stale", f"{name} 成分日期或身份不完整")
+        _validate_direct_components(combo_name=name, rows=rows, trade_date=trade_date)
+        if len(rows) != counts[name]:
+            component_count_warnings.append({
+                "combo": name,
+                "constituent_count": counts[name],
+                "returned_direct_count": len(rows),
+            })
         components[name] = rows
         memberships.extend({"membership_type": COMBOS[name], "tm_id": int(row["tmId"]),
                             "metadata_json": {"combo": name}} for row in rows)
@@ -228,39 +347,84 @@ def _collect_trend(client, *, trade_date: str, approved_budget: float) -> dict:
         memberships.append({"membership_type": "holding", "tm_id": int(row["tmId"]),
                             "metadata_json": {"update_dt": row.get("updateDt")}})
 
-    tm_ids = sorted({item["tm_id"] for item in memberships} | {int(market_status["tmId"])})
-    snapshots = client.get_snapshot(tm_ids, fields)
-    by_tm = {int(row["tmId"]): row for row in snapshots if row.get("tmId") is not None}
-    if set(tm_ids) - set(by_tm):
-        raise TrendAnimalsError("missing_required_fields", f"统一快照缺少 tmId：{sorted(set(tm_ids)-set(by_tm))}")
-    if any(row.get("asOfDate") != trade_date for row in snapshots):
-        raise TrendAnimalsError("data_stale", "统一快照包含非当日数据")
+    stock_ids = sorted({
+        int(row["tmId"]) for row in components.get("温转热(A股)", [])
+    })
+    etf_ids = sorted({
+        int(row["tmId"]) for row in components.get("温转热(ETF基金个股)", [])
+    })
+    if set(stock_ids) & set(etf_ids):
+        raise TrendAnimalsError("api_contract_error", "A股与 ETF 温转热成分出现重复 tmId")
+    candidate_ids = set(stock_ids) | set(etf_ids)
+    holding_ids = set(favorites_by_tm)
+    holding_overlap_ids = sorted(holding_ids & candidate_ids)
+    holding_only_ids = sorted(holding_ids - candidate_ids)
+    market_tm_id = int(market_status["tmId"])
 
-    industry_ids = sorted({int(row["industryTmId"]) for row in snapshots
-                           if row.get("industryTmId") is not None})
-    sector_ids = sorted(set(industry_ids + [int(market_status["tmId"])]))
-    missing_sector_ids = [tm_id for tm_id in sector_ids if tm_id not in by_tm]
-    if missing_sector_ids:
-        sector_rows = client.get_snapshot(missing_sector_ids, fields)
-        if any(row.get("asOfDate") != trade_date for row in sector_rows):
-            raise TrendAnimalsError("data_stale", "板块快照包含非当日数据")
-        snapshots.extend(sector_rows)
+    realized = _daily_cost_estimate(
+        docs=docs,
+        billing=billing,
+        component_counts={name: len(rows) for name, rows in components.items()},
+        snapshot_batches=[
+            ("candidate_core", CANDIDATE_FIELDS, len(candidate_ids)),
+            ("stock_industry", STOCK_INDUSTRY_FIELDS, len(stock_ids)),
+            ("holding_exit_extras", HOLDING_EXIT_FIELDS, len(holding_overlap_ids)),
+            ("holding_only", HOLDING_ONLY_FIELDS, len(holding_only_ids)),
+            ("market", MARKET_FIELDS, 1),
+        ],
+    )
+    # 成分调用后、较贵的快照调用前，按真实直接成分数和持仓重合关系再做一次闸门。
+    ensure_budget(realized["estimated_cost"], approved_budget)
+
+    batches = [
+        ("候选核心", sorted(candidate_ids), CANDIDATE_FIELDS),
+        ("A股候选行业", stock_ids, STOCK_INDUSTRY_FIELDS),
+        ("候选持仓退出补充", holding_overlap_ids, HOLDING_EXIT_FIELDS),
+        ("非候选持仓", holding_only_ids, HOLDING_ONLY_FIELDS),
+        ("A股大盘", [market_tm_id], MARKET_FIELDS),
+    ]
+    merged: dict[int, dict] = {}
+    for label, ids, fields in batches:
+        for raw in _fetch_snapshot_batch(
+            client, tm_ids=ids, fields=fields, trade_date=trade_date, label=label,
+        ):
+            tm_id = int(raw["tmId"])
+            merged[tm_id] = {**merged.get(tm_id, {}), **raw}
+    missing_symbols = sorted(
+        tm_id for tm_id in candidate_ids | holding_ids
+        if not merged.get(tm_id, {}).get("tickerSymbol")
+    )
+    if missing_symbols:
+        raise TrendAnimalsError(
+            "missing_required_fields", f"候选/持仓快照缺少 tickerSymbol：{missing_symbols}")
+    market_row = merged.get(market_tm_id, {})
+    if market_row.get("trendTemperatureCurr") is None or \
+            market_row.get("stopwinFlagByDangerSignal") is None:
+        raise TrendAnimalsError("missing_required_fields", "A股大盘快照缺少温度或危险信号")
+
     memberships.append({"membership_type": "market", "tm_id": int(market_status["tmId"]),
                         "metadata_json": {}})
-    memberships.extend({"membership_type": "sector", "tm_id": tm_id,
-                        "metadata_json": {}} for tm_id in industry_ids)
 
-    return {"snapshots": snapshots, "memberships": memberships, "estimated_cost": estimated,
+    requested_fields = sorted({field for _, _, fields in batches for field in fields})
+    return {"snapshots": list(merged.values()), "memberships": memberships,
+            "estimated_cost": realized["estimated_cost"],
             "actual_cost": ledger_delta(client, before),
-            "capabilities": {"volatility_field": volatility_field,
-                             "volatility_supported": bool(volatility_field)},
-            "requested_fields": fields}
+            "capabilities": {
+                "volatility_field": None,
+                "volatility_supported": False,
+                "volatility_replaced_by_boiling": True,
+                "industry_temperature_embedded": True,
+                "change_log_available": change_log_available,
+                "collection_plan_version": "minimum-fields-v2",
+                "cost_breakdown": realized["estimate_breakdown"],
+                "component_count_warnings": component_count_warnings,
+            },
+            "requested_fields": requested_fields}
 
 
 def _persist_trend(s: Session, dataset: DailyDataset, payload: dict) -> None:
     s.exec(delete(TrendDailyMembership).where(TrendDailyMembership.dataset_id == dataset.dataset_id))
     s.exec(delete(TrendDailySnapshot).where(TrendDailySnapshot.dataset_id == dataset.dataset_id))
-    volatility_field = payload["capabilities"].get("volatility_field")
     seen: set[int] = set()
     for raw in payload["snapshots"]:
         tm_id = int(raw["tmId"])
@@ -268,20 +432,25 @@ def _persist_trend(s: Session, dataset: DailyDataset, payload: dict) -> None:
             continue
         seen.add(tm_id)
         strength = raw.get("trendStrengthLocalCurr")
+        temperature_curr = raw.get("trendTemperatureCurr")
+        boiling = raw.get("stopwinFlagByBoilingTemperature")
+        if boiling is None and temperature_curr is not None:
+            # 实时规范把“沸腾止盈”定义为当前温度为“沸”，无需再购买同义字段。
+            boiling = temperature_curr == "沸"
         s.add(TrendDailySnapshot(
             dataset_id=dataset.dataset_id, tm_id=tm_id, code=raw.get("tickerSymbol"),
             name=raw.get("tickerName") or raw.get("industryName") or str(tm_id),
             asset=raw.get("asset"), industry_tm_id=raw.get("industryTmId"),
             industry_name=raw.get("industryName"),
             temperature_prev=raw.get("trendTemperaturePrev"),
-            temperature_curr=raw.get("trendTemperatureCurr"),
+            temperature_curr=temperature_curr,
             strength=float(strength) if isinstance(strength, (int, float)) else None,
             strength_change=raw.get("trendStrengthLocalChange"),
             right_side_days=int(raw["daysSinceTrendEntry"]) if isinstance(raw.get("daysSinceTrendEntry"), (int, float)) else None,
             phase=raw.get("trendPhaseCurr"), danger=raw.get("stopwinFlagByDangerSignal"),
-            boiling=raw.get("stopwinFlagByBoilingTemperature"),
+            boiling=boiling,
             champagne=raw.get("stopwinFlagByPopChampagne"),
-            volatility_up=raw.get(volatility_field) if volatility_field else None,
+            volatility_up=None,
             market_cap_yi=float(raw["marketCap"]) if isinstance(raw.get("marketCap"), (int, float)) else None,
             amount_yi=float(raw["amount1d"]) if isinstance(raw.get("amount1d"), (int, float)) else None,
             as_of_date=dataset.trade_date, raw_payload=raw, payload_hash=_hash_payload(raw),
@@ -475,6 +644,8 @@ def run_daily_collection(s: Session, *, trend_client, tushare_client: TusharePro
         retry_at = next_retry(now)
         if exc.code == "confirmation_required":
             dataset.status = "awaiting_budget"; retry_at = None
+            if isinstance(exc, BudgetConfirmationRequired):
+                dataset.estimated_cost = float(exc.estimated_cost)
         elif retry_at is None and not manual:
             dataset.status = "manual_required"
         else:
@@ -539,6 +710,11 @@ def approve_budget(s: Session, *, trade_date: str, amount: float) -> dict:
     dataset = get_dataset_by_date(s, trade_date)
     if amount <= 0:
         raise ValueError("invalid_budget")
+    if dataset.status == "awaiting_budget" and \
+            dataset.estimated_cost > 0 and amount + 1e-9 < dataset.estimated_cost:
+        raise ValueError(
+            f"approved_budget_below_estimate:"
+            f"需要至少 {dataset.estimated_cost:.3f} 元，提交 {amount:.3f} 元")
     dataset.approved_budget = float(amount)
     if dataset.status == "awaiting_budget":
         dataset.status = "pending"; dataset.error_code = None; dataset.error_message = None
