@@ -6,10 +6,11 @@ import json
 from datetime import datetime
 from uuid import uuid4
 
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import Session, select
 
 from backend.db import (
-    DisciplineVersion, PortfolioSnapshot, TradePlan, TradePlanItem,
+    DisciplineVersion, FeeSchedule, PortfolioSnapshot, TradePlan, TradePlanItem,
     DailyExitSignal, SignalSnapshot,
 )
 from backend.discipline.capacity import calculate_capacity, resonance_by_sector
@@ -20,7 +21,7 @@ from backend.discipline.rules import (
 from backend.discipline.selection import select_candidates
 
 
-def ensure_active_version(s: Session) -> DisciplineVersion:
+def ensure_active_version(s: Session, *, commit: bool = True) -> DisciplineVersion:
     existing = s.get(DisciplineVersion, RULES_VERSION)
     if existing is None:
         payload = dict(RULES)
@@ -40,13 +41,48 @@ def ensure_active_version(s: Session) -> DisciplineVersion:
     for previous in previous_active:
         previous.status = "retired"
         s.add(previous)
-    s.commit()
+    if commit:
+        s.commit()
+    else:
+        s.flush()
     s.refresh(existing)
     return existing
 
 
 def _norm_code(code: str) -> str:
     return str(code or "").strip().upper()
+
+
+def _code_key(code: str | None) -> str:
+    return _norm_code(str(code or "")).split(".", 1)[0]
+
+
+def _aggregate_positions(rows: list[dict], signals: dict[str, dict]) -> list[dict]:
+    """Collapse duplicate lot rows before creating one daily exit signal."""
+    grouped: dict[str, dict] = {}
+    for source in rows:
+        key = _code_key(source.get("code") or source.get("instrument_id"))
+        if not key:
+            # Preserve unmapped rows so the normal data-health gate reports them.
+            grouped[f"__unmapped_{len(grouped)}"] = dict(source)
+            continue
+        signal = signals.get(key) or {}
+        canonical_code = _norm_code(
+            signal.get("code") or signal.get("instrument_id")
+            or source.get("code") or source.get("instrument_id")
+        )
+        row = grouped.get(key)
+        if row is None:
+            row = dict(source)
+            row["code"] = canonical_code
+            row["shares"] = 0
+            grouped[key] = row
+        row["shares"] += int(source.get("shares") or 0)
+        if not float(row.get("current_price") or 0) and source.get("current_price") is not None:
+            row["current_price"] = source.get("current_price")
+        if not row.get("name") and source.get("name"):
+            row["name"] = source.get("name")
+    return list(grouped.values())
 
 
 def _source_dates(signal_date: str, payload: dict) -> dict:
@@ -58,8 +94,71 @@ def _source_dates(signal_date: str, payload: dict) -> dict:
     }
 
 
-def generate_plan(s: Session, payload: dict) -> dict:
-    version = ensure_active_version(s)
+def _candidate_sizing(candidate: dict, *, budget: float,
+                      fee_schedule: FeeSchedule | None) -> dict:
+    """按 100 股整手计算可执行数量，并保留不足一手的理论手数。"""
+    price = float(candidate.get("price") or candidate.get("current_price") or 0)
+    budget = max(0.0, float(budget))
+    one_lot_gross = price * 100 if price > 0 else None
+    fee_configured = bool(fee_schedule and fee_schedule.configured)
+    one_lot_fee: float | None = 0.0
+    if one_lot_gross is not None and fee_configured:
+        from backend.discipline.ledger import estimate_execution_fee
+        one_lot_fee = estimate_execution_fee(
+            fee_schedule,
+            code=str(candidate.get("code") or ""),
+            side="buy",
+            gross_amount=one_lot_gross,
+        )
+    elif one_lot_gross is not None:
+        one_lot_fee = None
+    one_lot_cost = (
+        one_lot_gross + one_lot_fee
+        if one_lot_gross is not None and one_lot_fee is not None
+        else one_lot_gross
+    )
+    theoretical_lots = budget / one_lot_cost if one_lot_cost else None
+    shares = int(budget // price // 100) * 100 if price > 0 else 0
+    estimated_fee: float | None = 0.0
+    if shares > 0 and fee_configured:
+        from backend.discipline.ledger import estimate_execution_fee
+        while shares > 0:
+            gross = shares * price
+            estimated_fee = estimate_execution_fee(
+                fee_schedule,
+                code=str(candidate.get("code") or ""),
+                side="buy",
+                gross_amount=gross,
+            )
+            if gross + estimated_fee <= budget + 1e-9:
+                break
+            shares -= 100
+    elif shares > 0:
+        estimated_fee = None
+    gross = shares * price
+    return {
+        "allocation_budget": round(budget, 2),
+        "theoretical_lots": round(theoretical_lots, 4) if theoretical_lots is not None else None,
+        "executable_lots": shares // 100,
+        "executable_shares": shares,
+        "one_lot_gross": round(one_lot_gross, 2) if one_lot_gross is not None else None,
+        "one_lot_fee": one_lot_fee,
+        "one_lot_cost": round(one_lot_cost, 2) if one_lot_cost is not None else None,
+        "budget_shortfall_to_one_lot": (
+            round(max(0.0, one_lot_cost - budget), 2)
+            if one_lot_cost is not None else None
+        ),
+        "estimated_gross": round(gross, 2),
+        "estimated_fee": estimated_fee,
+        "estimated_cash_required": (
+            round(gross + estimated_fee, 2) if estimated_fee is not None else None
+        ),
+        "fee_configured": fee_configured,
+    }
+
+
+def generate_plan(s: Session, payload: dict, *, commit: bool = True) -> dict:
+    version = ensure_active_version(s, commit=commit)
     input_hash = payload.get("input_hash")
     if input_hash:
         existing = s.exec(select(TradePlan).where(TradePlan.input_hash == input_hash)
@@ -88,9 +187,9 @@ def generate_plan(s: Session, payload: dict) -> dict:
         )
         s.add(snapshot); s.flush()
 
-    signals = {_norm_code(x.get("code") or x.get("instrument_id")): x
+    signals = {_code_key(x.get("code") or x.get("instrument_id")): x
                for x in payload.get("signals", [])}
-    positions = payload.get("positions", [])
+    positions = _aggregate_positions(payload.get("positions", []), signals)
     exit_rows: list[tuple[dict, dict]] = []
     released_value = 0.0
     unmapped: list[str] = []
@@ -99,7 +198,7 @@ def generate_plan(s: Session, payload: dict) -> dict:
         if not code:
             unmapped.append(p.get("name") or "unknown")
             continue
-        signal = signals.get(code)
+        signal = signals.get(_code_key(code))
         if signal is None:
             signal = {"temperature_curr": None, "volatility_up": None}
         existing_snapshot = s.exec(select(SignalSnapshot).where(
@@ -207,7 +306,7 @@ def generate_plan(s: Session, payload: dict) -> dict:
             data_sources=payload.get("source_modes") or {},
         )
         s.add(item); s.flush(); items.append(item)
-        sig = signals.get(code) or {}
+        sig = signals.get(_code_key(code)) or {}
         s.add(DailyExitSignal(
             plan_id=plan_id, instrument_id=code, signal_date=signal_date, execute_date=execute_date,
             danger=bool(sig.get("danger")),
@@ -219,13 +318,74 @@ def generate_plan(s: Session, payload: dict) -> dict:
             action_generated=d["action"], target_shares=d["target_shares"], valid_until=execute_date,
         ))
 
-    for c in selected["white_list"]:
-        price = float(c.get("price") or c.get("current_price") or 0)
-        budget = nav * cap.per_position_weight
-        shares = int(budget // price // 100) * 100 if price > 0 else 0
+    remaining_cash = cash
+    actionable_white_list = []
+    sized_watch_list = []
+    fee_schedule = s.get(FeeSchedule, "default")
+    ranked = [
+        *selected["white_list"],
+        *[
+            row for row in selected["watch_list"]
+            if row.get("capacity_reason") in {
+                "capacity_rank_exceeded", "environment_factor_zero",
+            }
+        ],
+    ]
+    ranked.sort(key=lambda row: int(row.get("selection_rank") or 10**9))
+    static_watch = [
+        row for row in selected["watch_list"]
+        if row.get("capacity_reason") not in {
+            "capacity_rank_exceeded", "environment_factor_zero",
+        }
+    ]
+    for c in ranked:
+        budget = min(nav * cap.per_position_weight, remaining_cash)
+        sizing = _candidate_sizing(c, budget=budget, fee_schedule=fee_schedule)
+        can_allocate = len(actionable_white_list) < cap.allowed_new_tools
+        if not can_allocate:
+            reason = (
+                "environment_factor_zero"
+                if cap.environment_factor <= 0
+                else "capacity_rank_exceeded"
+            )
+            sized_watch_list.append({
+                **c, **sizing,
+                "executable_lots": 0,
+                "executable_shares": 0,
+                "capacity_limit": cap.allowed_new_tools,
+                "capacity_reason": reason,
+            })
+            continue
+        if sizing["executable_shares"] <= 0:
+            sized_watch_list.append({
+                **c, **sizing,
+                "capacity_limit": cap.allowed_new_tools,
+                "capacity_reason": (
+                    "price_unavailable"
+                    if not float(c.get("price") or c.get("current_price") or 0)
+                    else "insufficient_cash"
+                ),
+            })
+            continue
+        sized = {
+            **c, **sizing,
+            "capacity_limit": cap.allowed_new_tools,
+            "capacity_reason": None,
+        }
+        actionable_white_list.append(sized)
+        shares = int(sizing["executable_shares"])
+        gross = float(sizing["estimated_gross"])
+        estimated_fee = float(sizing["estimated_fee"] or 0)
+        remaining_cash = round(remaining_cash - gross - estimated_fee, 2)
         evidence = {"checks": c["evidence"], "capacity": cap.as_dict(),
                     "ranking": {"strength": c.get("strength"), "amount_yi": c.get("amount_yi"),
-                                "overlap_exposure": c.get("overlap_exposure", 0)}}
+                                "overlap_exposure": c.get("overlap_exposure", 0),
+                                "selection_rank": c.get("selection_rank")},
+                    "cash": {"estimated_gross": gross, "estimated_fee": estimated_fee,
+                             "estimated_cash_required": gross + estimated_fee,
+                             "remaining_cash_after": remaining_cash,
+                             "allocation_budget": sizing["allocation_budget"],
+                             "theoretical_lots": sizing["theoretical_lots"]}}
         item = TradePlanItem(
             plan_id=plan_id, instrument_id=_norm_code(c.get("code")),
             name=c.get("name") or c.get("code"), asset_type=c["asset_type"], side="buy",
@@ -235,7 +395,36 @@ def generate_plan(s: Session, payload: dict) -> dict:
         )
         s.add(item); s.flush(); items.append(item)
 
-    s.commit()
+    selected["white_list"] = actionable_white_list
+    nominal_budget = min(nav * cap.per_position_weight, cash)
+    sized_static_watch = []
+    for row in static_watch:
+        sizing = _candidate_sizing(row, budget=nominal_budget, fee_schedule=fee_schedule)
+        sized_static_watch.append({
+            **row, **sizing,
+            "executable_lots": 0,
+            "executable_shares": 0,
+            "capacity_limit": cap.allowed_new_tools,
+        })
+    selected["watch_list"] = [*sized_watch_list, *sized_static_watch]
+    if actionable_white_list and not bool(fee_schedule and fee_schedule.configured):
+        health = dict(plan.data_health or {})
+        health_errors = list(health.get("errors") or [])
+        if "fee_schedule_not_configured" not in health_errors:
+            health_errors.append("fee_schedule_not_configured")
+        health["errors"] = health_errors
+        health["lockable"] = False
+        plan.data_health = health
+        flag_modified(plan, "data_health")
+    # JSON columns do not track in-place changes. Assign a fresh object so the
+    # cash-constrained white/watch lists are persisted for API and email reads.
+    plan.selection_snapshot = json.loads(json.dumps(selected, ensure_ascii=False))
+    flag_modified(plan, "selection_snapshot")
+    s.add(plan)
+    if commit:
+        s.commit()
+    else:
+        s.flush()
     return serialize_plan(s, plan_id, selection=selected)
 
 

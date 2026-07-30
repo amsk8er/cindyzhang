@@ -1,6 +1,6 @@
 FROM node:22-slim AS frontend-build
 
-RUN corepack enable
+RUN corepack enable && corepack prepare pnpm@11.5.0 --activate
 WORKDIR /build/frontend
 COPY trend-desk-app/frontend/package.json \
      trend-desk-app/frontend/pnpm-lock.yaml \
@@ -23,6 +23,7 @@ COPY --from=frontend-build /build/frontend/dist ./frontend/dist
 
 WORKDIR /app/portal
 COPY index.html ./
+COPY deployment-manifest.json ./
 COPY bracelet ./bracelet
 COPY bridge-blocker ./bridge-blocker
 COPY cindyzhang ./cindyzhang

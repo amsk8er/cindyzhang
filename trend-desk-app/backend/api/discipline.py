@@ -8,9 +8,22 @@ from fastapi import APIRouter, Body, File, Form, HTTPException, Request, UploadF
 from sqlmodel import Session, select
 
 from backend import config
-from backend.db import Batch, DailyReview, TradePlan
+from backend.db import Batch, BrokerImport, DailyReview, TradePlan
 from backend.discipline.accounts import confirm_ocr_positions
 from backend.discipline.broker import confirm_import, preview_import
+from backend.discipline.execution_ocr import (
+    cleanup_execution_images,
+    execution_temp_path,
+    get_execution_preview_status,
+    schedule_execution_preview,
+)
+from backend.discipline.ledger import (
+    add_adjustment,
+    confirm_no_execution,
+    ledger_status,
+    roll_forward,
+    update_fee_schedule,
+)
 from backend.discipline.data_sources import TushareProbeClient, probe_trend_animals
 from backend.discipline.daily_data import (
     approve_budget, before_collection_window, china_now, china_trade_date,
@@ -174,9 +187,18 @@ def positions_import_status(batch_id: str):
 def positions_confirm(batch_id: str, payload: dict = Body(default_factory=dict)):
     try:
         with Session(engine) as s:
-            return confirm_ocr_positions(
+            result = confirm_ocr_positions(
                 s, batch_id=batch_id, position_ids=payload.get("position_ids"),
                 nav=payload.get("nav"), cash=payload.get("cash"))
+            from backend.discipline.automation import maybe_finalize_after_input
+            automation = maybe_finalize_after_input(
+                s,
+                trade_date=str(result.get("signal_trade_date") or ""),
+                trigger="account_confirmation",
+            )
+            if automation is not None:
+                result["automation"] = automation
+            return result
     except Exception as exc:
         _http_error(exc)
 
@@ -255,9 +277,153 @@ async def broker_preview(plan_id: str, file: UploadFile = File(...)):
 def broker_confirm(import_id: int):
     try:
         with Session(engine) as s:
-            return confirm_import(s, import_id)
+            result = confirm_import(s, import_id)
+            from backend.discipline.automation import maybe_finalize_after_input
+            trade_dates = sorted({
+                str(row.get("trade_date") or "") for row in result.get("executions", [])
+                if row.get("trade_date")
+            })
+            if len(trade_dates) == 1:
+                automation = maybe_finalize_after_input(
+                    s, trade_date=trade_dates[0], trigger="execution_confirmation",
+                )
+                if automation is not None:
+                    result["automation"] = automation
+            return result
     except Exception as exc:
         _http_error(exc)
+
+
+@router.post("/executions/ocr/preview")
+async def executions_ocr_preview(
+    trade_date: str = Form(...),
+    files: list[UploadFile] = File(...),
+    backend: str | None = Form(None),
+):
+    if not files or len(files) > 10:
+        raise HTTPException(422, "execution_images_must_be_1_to_10")
+    paths: list[str] = []
+    filenames: list[str] = []
+    total = 0
+    scheduled = False
+    try:
+        for upload in files:
+            content = await upload.read()
+            total += len(content)
+            if not content or total > 20 * 1024 * 1024:
+                raise HTTPException(413, "execution_images_too_large")
+            path = execution_temp_path(upload.filename or "execution.png")
+            path.write_bytes(content)
+            paths.append(str(path))
+            filenames.append(upload.filename or path.name)
+        result = schedule_execution_preview(
+            engine=engine,
+            trade_date=trade_date,
+            filenames=filenames,
+            image_paths=paths,
+            client=get_client(backend),
+        )
+        scheduled = True
+        return result
+    except Exception as exc:
+        _http_error(exc)
+    finally:
+        if not scheduled:
+            cleanup_execution_images(paths)
+
+
+@router.get("/executions/ocr/status")
+def executions_ocr_status(job_id: str):
+    try:
+        return get_execution_preview_status(job_id)
+    except Exception as exc:
+        _http_error(exc)
+
+
+@router.post("/executions/ocr/{batch_id}/confirm")
+def executions_ocr_confirm(batch_id: str, payload: dict = Body(default_factory=dict)):
+    if payload.get("confirmed") is not True:
+        raise HTTPException(422, "explicit_confirmation_required")
+    try:
+        with Session(engine) as s:
+            audit = s.exec(select(BrokerImport).where(
+                BrokerImport.batch_id == batch_id,
+                BrokerImport.source == "broker_ocr",
+            )).first()
+            if audit is None or audit.import_id is None:
+                raise KeyError(batch_id)
+            if not audit.parsed_rows:
+                raise ValueError("no_valid_executions")
+            if audit.anomaly_rows and payload.get("accept_valid_rows_only") is not True:
+                raise ValueError("execution_anomalies_require_acknowledgement")
+            result = confirm_import(s, audit.import_id)
+            from backend.discipline.automation import maybe_finalize_after_input
+            automation = maybe_finalize_after_input(
+                s,
+                trade_date=str(audit.field_mapping.get("trade_date")),
+                trigger="execution_confirmation",
+            )
+            if automation is not None:
+                result["automation"] = automation
+            return result
+    except Exception as exc:
+        _http_error(exc)
+
+
+@router.post("/trading-days/{trade_date}/no-execution")
+def trading_day_no_execution(trade_date: str, payload: dict = Body(default_factory=dict)):
+    if payload.get("confirmed") is not True:
+        raise HTTPException(422, "explicit_confirmation_required")
+    try:
+        with Session(engine) as s:
+            result = confirm_no_execution(s, trade_date, payload.get("note"))
+            from backend.discipline.automation import maybe_finalize_after_input
+            automation = maybe_finalize_after_input(
+                s, trade_date=trade_date, trigger="no_execution_confirmation",
+            )
+            if automation is not None:
+                result["automation"] = automation
+            return result
+    except Exception as exc:
+        _http_error(exc)
+
+
+@router.post("/ledger/adjustments")
+def ledger_adjustment_create(payload: dict = Body(...)):
+    try:
+        with Session(engine) as s:
+            return add_adjustment(s, payload).model_dump()
+    except Exception as exc:
+        _http_error(exc)
+
+
+@router.post("/ledger/fee-schedule")
+def ledger_fee_schedule(payload: dict = Body(...)):
+    try:
+        with Session(engine) as s:
+            result = update_fee_schedule(s, payload).model_dump()
+            from backend.discipline.automation import maybe_finalize_after_input
+            maybe_finalize_after_input(
+                s, trade_date=china_trade_date(), trigger="fee_schedule_confirmation",
+            )
+            return result
+    except Exception as exc:
+        _http_error(exc)
+
+
+@router.post("/ledger/{trade_date}/roll-forward")
+def ledger_roll_forward(trade_date: str):
+    try:
+        with Session(engine) as s:
+            return roll_forward(s, trade_date).model_dump()
+    except Exception as exc:
+        _http_error(exc)
+
+
+@router.get("/ledger/status")
+def ledger_status_get(trade_date: str | None = None):
+    with Session(engine) as s:
+        return ledger_status(s, trade_date)
 
 
 @router.post("/review/{plan_id}")

@@ -9,7 +9,7 @@ from uuid import uuid4
 from sqlmodel import Session, select
 
 from backend.db import (
-    DailyDataset, DailyExitSignal, PortfolioSnapshot, PositionLot, SignalSnapshot,
+    DailyDataset, DailyExitSignal, FeeSchedule, PortfolioSnapshot, PositionLot, SignalSnapshot,
     TradePlan, TradePlanItem, TrendDailyMembership, TrendDailySnapshot,
     TushareDailyFact, VolatilitySupplement,
 )
@@ -17,7 +17,7 @@ from backend.discipline.exits import decide_exit
 from backend.discipline.data_sources import normalize_etf_benchmark
 from backend.discipline.plan import ensure_active_version, generate_plan, serialize_plan
 from backend.discipline.rules import RULES, RULES_HASH
-from backend.discipline.selection import deduplicate_same_index_etfs, evaluate_candidate
+from backend.discipline.selection import evaluate_candidate_pool
 
 
 def _hash(value) -> str:
@@ -25,12 +25,46 @@ def _hash(value) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _portfolio_plan_material(portfolio: PortfolioSnapshot) -> dict:
+    """Only account facts that can change a plan belong in its input hash.
+
+    Roll-forward adds audit metadata to the same authoritative broker snapshot
+    (price_date, reconciliation status, derivation and sync time).  Those fields
+    must not supersede an otherwise identical executable plan.
+    """
+    return {
+        "snapshot_id": portfolio.snapshot_id,
+        "trade_date": portfolio.trade_date,
+        "nav": portfolio.nav,
+        "cash": portfolio.cash,
+        "market_value": portfolio.market_value,
+        "source": portfolio.source,
+        "confirmed": portfolio.confirmed,
+        "as_of_date": portfolio.as_of_date,
+    }
+
+
+def _fee_plan_material(fee: FeeSchedule | None) -> dict:
+    if fee is None:
+        return {"configured": False}
+    return {
+        "configured": fee.configured,
+        "commission_rate": fee.commission_rate,
+        "minimum_commission": fee.minimum_commission,
+        "etf_commission_rate": fee.etf_commission_rate,
+        "etf_minimum_commission": fee.etf_minimum_commission,
+        "transfer_fee_rate": fee.transfer_fee_rate,
+        "stamp_duty_rate": fee.stamp_duty_rate,
+        "safety_multiplier": fee.safety_multiplier,
+    }
+
+
 def _bare(code: str | None) -> str:
     return str(code or "").upper().split(".")[0]
 
 
 def _asset_type(code: str | None, asset: str | None) -> str:
-    return "etf" if asset == "ETF基金" or _bare(code).startswith(("15", "16", "51", "56", "58")) else "stock"
+    return "etf" if asset == "ETF基金" or _bare(code).startswith(("15", "16", "51", "55", "56", "58")) else "stock"
 
 
 def _fallback_next_day(trade_date: str) -> str:
@@ -91,17 +125,9 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
                 ),
             })
 
-    evaluated = [evaluate_candidate(row) for row in candidates]
-    shadow = [row for row in evaluated if row["shadow"]]
-    eligible = [row for row in evaluated if row["eligible"] and not row["shadow"]]
-    rejected = [row for row in evaluated if not row["eligible"] and not row["shadow"]]
-    eligible.sort(key=lambda row: (-float(row.get("strength") or -1),
-                                   -float(row.get("amount_yi") or -1),
-                                   str(row.get("code") or "")))
-    eligible, duplicate_etfs = deduplicate_same_index_etfs(eligible)
-    eligible.sort(key=lambda row: (-float(row.get("strength") or -1),
-                                   -float(row.get("amount_yi") or -1),
-                                   str(row.get("code") or "")))
+    pool = evaluate_candidate_pool(candidates)
+    eligible = pool["ranked_eligible"]
+    duplicate_etfs = pool["duplicate_etfs"]
     market_temperature = market.temperature_curr if market else None
     environment_factor = float(
         RULES["capacity"]["environment_factors"].get(market_temperature, 0.0)
@@ -112,8 +138,8 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
         white_list = []
         watch_list = ([{**row, "capacity_reason": "environment_factor_zero"} for row in eligible]
                       + duplicate_etfs)
-    selection = {"white_list": white_list, "watch_list": watch_list, "shadow_pool": shadow,
-                 "rejected": rejected, "capacity": {
+    selection = {"white_list": white_list, "watch_list": watch_list,
+                 "shadow_pool": pool["shadow_pool"], "rejected": pool["rejected"], "capacity": {
                      "status": "waiting_account", "market_temperature": market_temperature,
                      "environment_factor": environment_factor,
                  }}
@@ -249,34 +275,49 @@ def ensure_signal_plan(s: Session, dataset_id: str) -> dict:
 
 
 def ensure_executable_plan(s: Session, *, dataset_id: str, portfolio_snapshot_id: int,
-                           change_notice: str | None = None) -> dict:
+                           change_notice: str | None = None,
+                           commit: bool = True) -> dict:
     ctx = dataset_context(s, dataset_id)
     dataset: DailyDataset = ctx["dataset"]
     portfolio = s.get(PortfolioSnapshot, portfolio_snapshot_id)
     if portfolio is None or not portfolio.confirmed:
         raise ValueError("account_not_confirmed")
+    # Position lots are a durable ledger, not a daily OCR snapshot.  The current
+    # open lots remain authoritative until confirmed executions/adjustments
+    # change them; an all-cash account is also a valid executable account.
     lots = s.exec(select(PositionLot).where(
-        PositionLot.as_of_date == dataset.trade_date,
-        PositionLot.source == "broker_ocr_confirmed")).all()
-    if not lots:
-        raise ValueError("no_confirmed_positions")
-    input_hash = _hash({"dataset": dataset.dataset_hash, "portfolio": portfolio.model_dump(),
-                        "lots": [row.model_dump() for row in lots],
-                        "supplements": ctx["supplements"], "rules": RULES_HASH,
-                        "stage": "executable"})
+        PositionLot.remaining_shares > 0).order_by(
+            PositionLot.instrument_id, PositionLot.opened_on, PositionLot.lot_id)).all()
+    signal_by_bare = {_bare(row["code"]): row for row in ctx["signals"]}
+    position_by_bare: dict[str, dict] = {}
+    for lot in lots:
+        key = _bare(lot.instrument_id)
+        signal = signal_by_bare.get(key)
+        row = position_by_bare.get(key)
+        if row is None:
+            row = {
+                "code": (signal.get("code") if signal else lot.instrument_id),
+                "name": lot.name,
+                "asset_type": lot.asset_type,
+                "shares": 0,
+                "current_price": signal.get("price") if signal else 0,
+            }
+            position_by_bare[key] = row
+        row["shares"] += lot.remaining_shares
+    positions = list(position_by_bare.values())
+    fee_material = _fee_plan_material(s.get(FeeSchedule, "default"))
+    input_hash = _hash({"dataset": dataset.dataset_hash,
+                        "portfolio": _portfolio_plan_material(portfolio),
+                        "positions": positions, "supplements": ctx["supplements"],
+                        "fee_schedule": fee_material,
+                        "rules": RULES_HASH, "stage": "executable"})
     existing = s.exec(select(TradePlan).where(TradePlan.input_hash == input_hash)).first()
     if existing is not None:
         return serialize_plan(s, existing.plan_id)
-    signal_by_bare = {_bare(row["code"]): row for row in ctx["signals"]}
-    positions = []
     unmapped = []
-    for lot in lots:
-        signal = signal_by_bare.get(_bare(lot.instrument_id))
-        if signal is None:
-            unmapped.append(lot.instrument_id)
-        positions.append({"code": lot.instrument_id, "name": lot.name,
-                          "asset_type": lot.asset_type, "shares": lot.remaining_shares,
-                          "current_price": signal.get("price") if signal else 0})
+    for key, position in position_by_bare.items():
+        if key not in signal_by_bare:
+            unmapped.append(position["code"])
     previous = _latest_plan(s, dataset_id)
     payload = {
         "signal_date": dataset.trade_date, "execute_date": ctx["execute_date"],
@@ -295,20 +336,27 @@ def ensure_executable_plan(s: Session, *, dataset_id: str, portfolio_snapshot_id
                     "as_of_date": portfolio.as_of_date, "source": portfolio.source},
         "positions": positions, "signals": ctx["signals"], "candidates": ctx["candidates"],
     }
-    result = generate_plan(s, payload)
+    result = generate_plan(s, payload, commit=commit)
     if unmapped:
         plan = s.get(TradePlan, result["plan_id"])
         health = dict(plan.data_health or {}); errors = list(health.get("errors") or [])
         if "unmapped_positions" not in errors:
             errors.append("unmapped_positions")
         health["errors"] = errors; health["lockable"] = False
-        health["unmapped_positions"] = unmapped; plan.data_health = health; s.add(plan); s.commit()
+        health["unmapped_positions"] = unmapped; plan.data_health = health; s.add(plan)
+        if commit:
+            s.commit()
+        else:
+            s.flush()
         result = serialize_plan(s, plan.plan_id)
     for old in s.exec(select(TradePlan).where(
         TradePlan.dataset_id == dataset_id, TradePlan.plan_stage == "executable",
         TradePlan.status == "draft", TradePlan.plan_id != result["plan_id"])).all():
         old.status = "expired"; old.change_notice = "已被新的账户或信号草稿替代"; s.add(old)
-    s.commit()
+    if commit:
+        s.commit()
+    else:
+        s.flush()
     return result
 
 
