@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "trend_desk_source_commit": "471158176309c0ae19df3061620c896a341283ac",
+  "trend_desk_source_commit": "afeaf2ad65a3a9cb1773773de13cfbc4fb99fca9",
   "runtime_file_count": 180,
   "runtime_tree_sha256": "ce78aad496d7429a278dafebfa8d73edac576238b7f5d9b6d0f5fc98afbb9d11",
   "sensory_vocabulary_source_commit": "328274342c76563afd43ff07b9c24225a68f10e6",
