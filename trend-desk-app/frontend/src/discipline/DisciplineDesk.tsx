@@ -10,12 +10,14 @@ import {
   lockDisciplinePlan, previewBrokerImport, previewExecutionScreenshots,
   previewDisciplineOcrFallback,
   confirmExecutionOcr, confirmNoExecution, rollForwardLedger,
-  runAutomationNow, sendAutomationTestEmail, updateFeeSchedule,
+  runAutomationNow, sendAutomationTestEmail, updateFeeSchedule, getUsManualCapabilities,
   type BrokerImportPreview, type DailyDatasetStatus, type DisciplineCandidate,
   type DisciplineEvidence, type DisciplinePlan, type DisciplinePlanItem,
   type DisciplineVersion, type Position,
 } from "../api";
 import "./discipline.css";
+import UsManualDesk from "./UsManualDesk";
+import UsManualDataAudit from "./UsManualDataAudit";
 
 const VISION_BACKEND_KEY = "td-vision-backend";
 const backendLabel: Record<string, string> = {
@@ -26,16 +28,17 @@ const backendLabel: Record<string, string> = {
   openai_compatible: "OpenAI 兼容视觉 API",
 };
 
-type Page = "desk" | "review" | "data";
+type Page = "desk" | "us" | "review" | "data";
 type CandidateGroup = "watch" | "shadow" | "rejected";
 type DrawerPayload =
   | { kind: "action"; item: DisciplinePlanItem; candidate?: DisciplineCandidate }
   | { kind: "candidate"; candidate: DisciplineCandidate; group: CandidateGroup };
 
 const pages: { id: Page; label: string; mark: string }[] = [
-  { id: "desk", label: "交易台", mark: "01" },
-  { id: "review", label: "复盘", mark: "02" },
-  { id: "data", label: "数据与规则", mark: "03" },
+  { id: "desk", label: "A股交易台", mark: "01" },
+  { id: "us", label: "美股手工", mark: "02" },
+  { id: "review", label: "复盘", mark: "03" },
+  { id: "data", label: "数据与规则", mark: "04" },
 ];
 
 const sideLabel: Record<string, string> = {
@@ -64,19 +67,24 @@ export default function DisciplineDesk({
   const [planId, setPlanId] = useState("");
   const [drawer, setDrawer] = useState<DrawerPayload | null>(null);
   const [preview, setPreview] = useState<BrokerImportPreview | null>(null);
+  const usCapabilitiesQ = useQuery({
+    queryKey: ["us-manual-capabilities"], queryFn: getUsManualCapabilities, retry: false,
+  });
+  const isUsPage = page === "us";
   const dataQ = useQuery({
     queryKey: ["discipline-data-today"], queryFn: getDisciplineTodayData,
+    enabled: !isUsPage,
     refetchInterval: q => ["checking", "fetching", "waiting_retry"].includes(q.state.data?.status ?? "") ? 30_000 : false,
   });
-  const plans = useQuery({ queryKey: ["discipline-plans"], queryFn: getDisciplinePlans });
+  const plans = useQuery({ queryKey: ["discipline-plans"], queryFn: getDisciplinePlans, enabled: !isUsPage });
   useEffect(() => {
     if (!planId && plans.data?.[0]?.plan_id) setPlanId(plans.data[0].plan_id);
   }, [planId, plans.data]);
   const planQ = useQuery({
-    queryKey: ["discipline-plan", planId], queryFn: () => getDisciplinePlan(planId), enabled: !!planId,
+    queryKey: ["discipline-plan", planId], queryFn: () => getDisciplinePlan(planId), enabled: !!planId && !isUsPage,
   });
   const plan = planQ.data ?? null;
-  const versionQ = useQuery({ queryKey: ["discipline-version"], queryFn: getDisciplineVersion });
+  const versionQ = useQuery({ queryKey: ["discipline-version"], queryFn: getDisciplineVersion, enabled: !isUsPage });
   const reviewQ = useQuery({
     queryKey: ["discipline-review", planId], queryFn: () => getDisciplineReview(planId),
     enabled: !!planId && page === "review", retry: false,
@@ -118,7 +126,7 @@ export default function DisciplineDesk({
         <span className="brand-mark">TD</span>
         <div><b>Trend Desk</b><small>纪律交易台</small></div>
       </div>
-      <nav>{pages.map(item => <button
+      <nav>{pages.filter(item => item.id !== "us" || usCapabilitiesQ.data?.enabled).map(item => <button
         key={item.id}
         data-testid={`nav-${item.id}`}
         className={page === item.id ? "active" : ""}
@@ -132,7 +140,7 @@ export default function DisciplineDesk({
       </div>
     </aside>
     <main className="discipline-main">
-      <header className="discipline-topbar">
+      {!isUsPage && <header className="discipline-topbar">
         <div className="date-strip">
           <b>信号日</b><span className="mono">{plan?.signal_date ?? dataQ.data?.trade_date ?? "—"}</span>
           <b>执行日</b><span className="mono">{plan?.execute_date ?? "等待生成"}</span>
@@ -164,8 +172,9 @@ export default function DisciplineDesk({
             {planStatusLabel[plan?.status ?? ""] ?? statusLabel[dataQ.data?.status ?? "pending"]}
           </span>
         </div>
-      </header>
-      {manualCollect.isError && <ErrorLine error={manualCollect.error as Error} />}
+      </header>}
+      {!isUsPage && manualCollect.isError && <ErrorLine error={manualCollect.error as Error} />}
+      {page === "us" && <UsManualDesk />}
       {page === "desk" && <TradingDesk
         dataset={dataQ.data}
         plan={plan}
@@ -676,6 +685,7 @@ function DataAudit({ dataset, plan, version, onOpenPipeline, onRefresh }: { data
   const preview = useMutation({ mutationFn: () => previewDisciplineOcrFallback(dataset!.trade_date, batchId), onSuccess: setFallbackPreview });
   const confirm = useMutation({ mutationFn: () => confirmDisciplineOcrFallback(dataset!.trade_date, batchId), onSuccess: onRefresh });
   return <section data-testid="page-data" className="discipline-page"><PageTitle eyebrow="DATA & RULE AUDIT" title="数据与规则可信度" aside="历史页面只读数据库" />
+    <UsManualDataAudit />
     <div className="audit-grid"><article><label>纪律版本</label><strong>{plan?.discipline_version ?? String(version?.version ?? "—")}</strong><p className="mono">{plan?.rules_hash?.slice(0, 16) ?? "等待计划"}</p></article><article><label>每日数据集</label><strong>{statusLabel[dataset?.status ?? "pending"]}</strong><p className="mono">{dataset?.dataset_id ?? "—"}</p></article><article><label>来源模式</label><strong>{dataset?.source_mode ?? "—"}</strong><p>{plan?.data_health.lockable ? "全部闸门通过" : (plan?.data_health.errors ?? []).join(" · ") || "等待生成"}</p></article></div>
     <RuleBook version={version} />
     <AutomationPanel tradeDate={dataset?.trade_date} />

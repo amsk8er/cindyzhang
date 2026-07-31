@@ -36,13 +36,18 @@ async def lifespan(app: FastAPI):
     ):
         log.info("relocated legacy DB out of iCloud (D7): %s → %s", config.LEGACY_DB_PATH, config.DB_PATH)
     from backend.discipline.scheduler import scheduler_enabled, scheduler_loop
+    from backend.us_manual.scheduler import (
+        scheduler_enabled as us_scheduler_enabled,
+        scheduler_loop as us_scheduler_loop,
+    )
 
     scheduler_task = None
+    us_scheduler_task = None
     bootstrap_task = None
     app.state.database_ready = False
 
     async def bootstrap_database_and_scheduler():
-        nonlocal scheduler_task
+        nonlocal scheduler_task, us_scheduler_task
         try:
             added = await asyncio.to_thread(ensure_database_ready)
             if added:
@@ -55,6 +60,8 @@ async def lifespan(app: FastAPI):
             app.state.database_ready = True
             if scheduler_enabled():
                 scheduler_task = asyncio.create_task(scheduler_loop())
+            if us_scheduler_enabled():
+                us_scheduler_task = asyncio.create_task(us_scheduler_loop())
         except Exception as exc:
             app.state.database_startup_error = str(exc)
             log.exception("database bootstrap failed; private APIs remain gated")
@@ -79,6 +86,12 @@ async def lifespan(app: FastAPI):
             scheduler_task.cancel()
             try:
                 await scheduler_task
+            except asyncio.CancelledError:
+                pass
+        if us_scheduler_task is not None:
+            us_scheduler_task.cancel()
+            try:
+                await us_scheduler_task
             except asyncio.CancelledError:
                 pass
 
@@ -158,12 +171,14 @@ from backend.api.read import router as read_router  # noqa: E402
 from backend.api.swing import router as swing_router  # noqa: E402
 from backend.api.discipline import router as discipline_router  # noqa: E402
 from backend.api.automation import router as automation_router  # noqa: E402
+from backend.api.us_manual import router as us_manual_router  # noqa: E402
 app.include_router(routes_router)
 app.include_router(sse_router)
 app.include_router(read_router)
 app.include_router(swing_router)
 app.include_router(discipline_router)
 app.include_router(automation_router)
+app.include_router(us_manual_router)
 
 # --- single-port deploy: FastAPI serves the built frontend (spec §12.1) ---
 # Registered AFTER the API routers so /api/* always wins; the SPA catch-all only

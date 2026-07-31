@@ -73,7 +73,13 @@ def ledger_mark(client) -> set[tuple]:
     return {ledger_signature(row) for row in rows if isinstance(row, dict)}
 
 
-def ledger_delta(client, before: set[tuple]) -> float | None:
+def ledger_rows_after(client, before: set[tuple]) -> list[dict] | None:
+    """Return new ledger rows with one post-run request.
+
+    The balance endpoint is free but limited to one request per second.  Keeping
+    the raw delta available lets callers attribute costs to stages without
+    issuing several back-to-back ledger requests.
+    """
     if not before:
         return None
     try:
@@ -82,12 +88,25 @@ def ledger_delta(client, before: set[tuple]) -> float | None:
         return None
     if not isinstance(rows, list):
         return None
+    return [
+        row for row in rows
+        if isinstance(row, dict) and ledger_signature(row) not in before
+    ]
+
+
+def ledger_rows_cost(rows: list[dict] | None) -> float | None:
+    if rows is None:
+        return None
     total = 0.0
     found = False
     for row in rows:
-        if not isinstance(row, dict) or ledger_signature(row) in before:
+        if not isinstance(row, dict):
             continue
         cost = row.get("apiCost")
         if isinstance(cost, (int, float)):
             total += float(cost); found = True
     return round(total, 6) if found else 0.0
+
+
+def ledger_delta(client, before: set[tuple]) -> float | None:
+    return ledger_rows_cost(ledger_rows_after(client, before))

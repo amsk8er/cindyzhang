@@ -55,6 +55,38 @@ TREND_DAILY_HEARTBEAT_WINDOW_SECONDS = int(os.getenv(
 TREND_DAILY_HEARTBEAT_IDLE_SECONDS = int(os.getenv(
     "TREND_DAILY_HEARTBEAT_IDLE_SECONDS", "420"))
 
+# --- 美股手工执行台 ---------------------------------------------------------
+# 只读趋势/公开报价 + 人工成交台账；本项目绝不保存 Bitget 私有凭证或下单。
+US_MANUAL_DESK_ENABLED = os.getenv("US_MANUAL_DESK_ENABLED", "true").lower() == "true"
+US_MANUAL_QUOTE_TIMEOUT_S = float(os.getenv("US_MANUAL_QUOTE_TIMEOUT_S", "10"))
+US_MANUAL_SCHEDULER_ENABLED = os.getenv(
+    "US_MANUAL_SCHEDULER_ENABLED", "false").lower() == "true"
+US_MANUAL_TIMEZONE = os.getenv("US_MANUAL_TIMEZONE", "Asia/Shanghai")
+US_MANUAL_MANUAL_START = os.getenv("US_MANUAL_MANUAL_START", "07:00")
+US_MANUAL_AUTO_START = os.getenv("US_MANUAL_AUTO_START", "08:00")
+US_MANUAL_AUTO_CUTOFF = os.getenv("US_MANUAL_AUTO_CUTOFF", "10:00")
+US_MANUAL_RETRY_MINUTES = int(os.getenv("US_MANUAL_RETRY_MINUTES", "30"))
+US_MANUAL_DAILY_AUTO_BUDGET = float(os.getenv("US_MANUAL_DAILY_AUTO_BUDGET", "5.00"))
+US_MANUAL_LEASE_MINUTES = int(os.getenv("US_MANUAL_LEASE_MINUTES", "10"))
+
+# --- 美股 H5 历史双源止损（只读兼容） / H6 执行纪律 -----------------------
+# 该开关仅供 H5 历史模块读取；所有 H5 写入口已经退役。
+US_MANUAL_STOP_MODE = os.getenv("US_MANUAL_STOP_MODE", "off").strip().lower()
+if US_MANUAL_STOP_MODE not in {"off", "shadow", "active"}:
+    raise RuntimeError("US_MANUAL_STOP_MODE must be off, shadow, or active")
+US_MANUAL_STOP_QUOTE_MAX_AGE_MINUTES = int(os.getenv(
+    "US_MANUAL_STOP_QUOTE_MAX_AGE_MINUTES", "30"))
+# H6: off 仅保留筛选证据；shadow 生成 SEC/Bitget 锚点但不允许分配；
+# active 才允许冻结推荐分配。H6 不调用 Wind。
+US_MANUAL_H6_MODE = os.getenv("US_MANUAL_H6_MODE", "off").strip().lower()
+if US_MANUAL_H6_MODE not in {"off", "shadow", "active"}:
+    raise RuntimeError("US_MANUAL_H6_MODE must be off, shadow, or active")
+US_MANUAL_SEC_USER_AGENT = os.getenv("US_MANUAL_SEC_USER_AGENT", "").strip()
+US_MANUAL_ETF_EVIDENCE_MAX_AGE_DAYS = int(os.getenv(
+    "US_MANUAL_ETF_EVIDENCE_MAX_AGE_DAYS", "31"))
+# H5 只读兼容模块保留的超时配置，不是 H6 依赖。
+WIND_MCP_TIMEOUT_S = float(os.getenv("WIND_MCP_TIMEOUT_S", "60"))
+
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 for d in (DATA, BACKUPS, INBOX, ARCHIVE, FAILED, REPORTS, MANIFESTS):
     d.mkdir(parents=True, exist_ok=True)
