@@ -87,9 +87,7 @@ def _headers() -> dict[str, str]:
     # imported. Read these values at request time so a local/private setting
     # actually takes effect without copying the contact email into source.
     agent = os.getenv("US_MANUAL_SEC_USER_AGENT", "").strip()
-    if not agent and os.getenv(
-        "US_MANUAL_SEC_USE_NOTIFICATION_EMAIL", "false",
-    ).strip().lower() == "true":
+    if not agent:
         contact = os.getenv("TREND_EMAIL_TO", config.EMAIL_TO).strip()
         if contact and "@" in contact:
             agent = f"TrendDesk/1.0 {contact}"
@@ -97,7 +95,7 @@ def _headers() -> dict[str, str]:
         raise UsManualError(
             "sec_user_agent_not_configured",
             "SEC 自动访问需要配置含联系邮箱的 US_MANUAL_SEC_USER_AGENT，"
-            "或明确启用 US_MANUAL_SEC_USE_NOTIFICATION_EMAIL",
+            "或配置现有通知邮箱 TREND_EMAIL_TO",
             503,
         )
     return {"User-Agent": agent, "Accept-Encoding": "gzip, deflate", "Accept": "application/json,text/html"}
