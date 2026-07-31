@@ -26,7 +26,7 @@ from backend.portal_app import app  # noqa: E402
 
 
 def test_portal_schema_contract_matches_production_migration():
-    assert schema.ALEMBIC_HEAD == "20260730_01"
+    assert schema.ALEMBIC_HEAD == "20260731_05"
 
 
 def test_portal_and_legacy_projects_are_served():

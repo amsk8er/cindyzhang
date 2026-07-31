@@ -58,12 +58,16 @@ def _batches(values: list[int], size: int = MAX_SNAPSHOT_BATCH) -> list[list[int
     return [values[index:index + size] for index in range(0, len(values), size)]
 
 
-def bitget_us_stock_universe(pool: dict) -> list[dict]:
-    """从公开交集存档取出 Bitget 的美股个股，ETF 和非严格匹配一律不混入。"""
+def bitget_us_universe(*, pool: dict, root_assets: tuple[str, ...]) -> list[dict]:
+    """从公开交集存档提取严格匹配的 Bitget 美股范围。
+
+    成员归档日期是身份来源，不是每日趋势快照日期。这样一份经批准的覆盖
+    存档可以在后续数据日复用，避免把 ``all_basic=1`` 覆盖查询误做成日任务。
+    """
     rows: list[dict] = []
     seen_tm_ids: set[int] = set()
     for row in pool.get("candidates") or []:
-        if not isinstance(row, dict) or row.get("root_asset") != "美股":
+        if not isinstance(row, dict) or row.get("root_asset") not in root_assets:
             continue
         tm_id = _int(row.get("tmId"))
         symbol = _text(row.get("tickerSymbol")).upper()
@@ -95,17 +99,22 @@ def bitget_us_stock_universe(pool: dict) -> list[dict]:
     return sorted(rows, key=lambda item: (item["tickerSymbol"], item["tmId"]))
 
 
-def build_signal_scan_plan(*, pool: dict, billing: list[dict], expected_as_of_date: str) -> dict:
+def bitget_us_stock_universe(pool: dict) -> list[dict]:
+    """首版实盘范围：严格匹配的 Bitget 美股个股。"""
+    return bitget_us_universe(pool=pool, root_assets=("美股",))
+
+
+def bitget_us_etf_observation_universe(pool: dict) -> list[dict]:
+    """美国 ETF 仍归档、计数和展示，但首版不进入买入计划。"""
+    return bitget_us_universe(pool=pool, root_assets=("美国ETF",))
+
+
+def build_signal_scan_plan(*, pool: dict, billing: list[dict], expected_as_of_date: str,
+                           root_assets: tuple[str, ...] = ("美股",)) -> dict:
     """构造最小字段、最多 300 行一批的计费计划，但绝不发起快照请求。"""
-    universe = bitget_us_stock_universe(pool)
+    universe = bitget_us_universe(pool=pool, root_assets=root_assets)
     if not expected_as_of_date:
         raise TrendAnimalsError("data_stale", "美股更新状态缺少 asOfDate")
-    stale = [row["tickerSymbol"] for row in universe if row.get("asOfDate") != expected_as_of_date]
-    if stale:
-        raise TrendAnimalsError(
-            "data_stale",
-            f"公开池日期与趋势动物美股日期不一致；需先刷新覆盖池（示例：{stale[:5]}）",
-        )
     tm_ids = [row["tmId"] for row in universe]
     batches = _batches(tm_ids)
     estimated_parts = [estimate_snapshot_cost(SIGNAL_FIELDS, len(batch), billing) for batch in batches]
@@ -114,6 +123,8 @@ def build_signal_scan_plan(*, pool: dict, billing: list[dict], expected_as_of_da
         "scope": US_MICRO_LIVE_SCOPE,
         "rules_version": US_MICRO_LIVE_VERSION,
         "as_of_date": expected_as_of_date,
+        "root_assets": list(root_assets),
+        "membership_as_of_dates": sorted({str(row.get("asOfDate") or "") for row in universe}),
         "universe_count": len(universe),
         "requested_fields": list(SIGNAL_FIELDS),
         "batches": [{"tm_ids": batch, "row_count": len(batch), "estimated_cost_cny": cost}
@@ -122,6 +133,10 @@ def build_signal_scan_plan(*, pool: dict, billing: list[dict], expected_as_of_da
         "field_saving_note": (
             "第一阶段只读取温度当前/前期和右侧自然日数；价格、成交额、行业温度、强度"
             "只允许在温转热候选的第二阶段按实际候选数再取。"
+        ),
+        "membership_date_note": (
+            "成员归档日期仅表示趋势动物覆盖身份的来源；付费快照行必须匹配 as_of_date。"
+            "根节点每日更新不自动触发全量成员覆盖刷新。"
         ),
         "execution_guard": (
             "仅生成手工复核对象；不代表账户可交易资格，不创建订单，不调用 Bitget 下单接口。"
@@ -143,11 +158,12 @@ def right_side_age_bucket(days: int | None, *, entry_max_days: int = DEFAULT_ENT
 
 
 def classify_signal_rows(*, pool: dict, snapshot_rows: list[dict], expected_as_of_date: str,
-                         entry_max_days: int = DEFAULT_ENTRY_MAX_RIGHT_SIDE_DAYS) -> dict:
+                         entry_max_days: int = DEFAULT_ENTRY_MAX_RIGHT_SIDE_DAYS,
+                         root_assets: tuple[str, ...] = ("美股",)) -> dict:
     """合并公开池和最小快照，保留所有不通过原因以便观察筛选宽松程度。"""
     if entry_max_days < 1:
         raise ValueError("entry_max_days 必须大于等于 1")
-    universe = bitget_us_stock_universe(pool)
+    universe = bitget_us_universe(pool=pool, root_assets=root_assets)
     snapshots: dict[int, dict] = {}
     for raw in snapshot_rows:
         if not isinstance(raw, dict):
@@ -212,6 +228,8 @@ def classify_signal_rows(*, pool: dict, snapshot_rows: list[dict], expected_as_o
         "scope": US_MICRO_LIVE_SCOPE,
         "rules_version": US_MICRO_LIVE_VERSION,
         "as_of_date": expected_as_of_date,
+        "root_assets": list(root_assets),
+        "membership_as_of_dates": sorted({str(row.get("asOfDate") or "") for row in universe}),
         "entry_max_right_side_calendar_days": entry_max_days,
         "right_side_age_field_note": (
             "daysSinceTrendEntry 是右侧状态开始后的自然日数（含非交易日），"

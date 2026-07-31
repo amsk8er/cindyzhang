@@ -55,6 +55,64 @@ _EXPECTED = {
                      "next_retry_at": "DATETIME"},
     # 强度周变化只作为候选与持仓观察项，不参与硬筛选、排序或离场。
     "trenddailysnapshot": {"strength_change": "VARCHAR"},
+    "us_daily_run": {
+        "estimated_total_cost_cny": "NUMERIC(20, 8)",
+        "actual_total_cost_cny": "NUMERIC(20, 8)",
+        "daily_cost_cap_cny": "NUMERIC(20, 8)",
+        "cost_breakdown_json": "JSON",
+        "trigger": "VARCHAR",
+        "attempt_count": "INTEGER",
+        "next_retry_at": "DATETIME",
+        "lease_owner": "VARCHAR",
+        "lease_expires_at": "DATETIME",
+        "exit_status": "VARCHAR",
+        "environment_status": "VARCHAR",
+        "etf_mapping_status": "VARCHAR",
+    },
+    "us_candidate_snapshot": {
+        "gate_passed": "BOOLEAN",
+        "ticker_labels": "JSON",
+        "trend_phase_curr": "VARCHAR",
+        "observation_rank": "INTEGER",
+        "reference_price_usdt": "NUMERIC(24, 8)",
+        "reference_price_at": "DATETIME",
+        "reference_price_source": "VARCHAR",
+        "quote_status": "VARCHAR",
+        "environment_id": "VARCHAR",
+        "etf_identity_id": "VARCHAR",
+        "etf_benchmark_evidence_id": "VARCHAR",
+        "benchmark_family_id": "VARCHAR",
+        "exposure_key": "VARCHAR",
+        "benchmark_status": "VARCHAR",
+    },
+    "us_manual_plan_item": {
+        "stop_suggestion_id": "VARCHAR",
+        "stop_review_id": "VARCHAR",
+        "sizing_preview_id": "VARCHAR",
+        "stop_anchor_type": "VARCHAR",
+        "stop_anchor_date": "VARCHAR",
+        "stop_evidence_json": "JSON",
+        "allocation_preview_item_id": "INTEGER",
+        "risk_anchor_id": "VARCHAR",
+        "environment_id": "VARCHAR",
+        "exit_decision_id": "VARCHAR",
+        "risk_anchor_price": "NUMERIC(24, 8)",
+        "risk_anchor_date": "VARCHAR",
+        "anchor_loss_estimate_usdt": "NUMERIC(20, 8)",
+    },
+    "us_manual_plan": {"allocation_preview_id": "VARCHAR"},
+    "us_position_lot": {
+        "stop_source": "VARCHAR",
+        "stop_suggestion_id": "VARCHAR",
+        "stop_review_id": "VARCHAR",
+        "stop_anchor_type": "VARCHAR",
+        "stop_anchor_date": "VARCHAR",
+        "stop_evidence_json": "JSON",
+        "tm_id": "INTEGER",
+        "rules_version": "VARCHAR",
+        "risk_anchor_id": "VARCHAR",
+        "environment_id": "VARCHAR",
+    },
 }
 
 
@@ -220,5 +278,23 @@ def ensure_columns(engine) -> list[str]:
                 "UPDATE trenddailysnapshot "
                 "SET strength_change = json_extract(raw_payload, '$.trendStrengthLocalChange') "
                 "WHERE strength_change IS NULL AND raw_payload IS NOT NULL"))
+        if "us_candidate_snapshot.benchmark_status" in added:
+            s.exec(text(  # type: ignore[call-arg]
+                "UPDATE us_candidate_snapshot SET benchmark_status = 'not_applicable' "
+                "WHERE benchmark_status IS NULL"))
+        if "us_candidate_snapshot.gate_passed" in added:
+            s.exec(text(  # type: ignore[call-arg]
+                "UPDATE us_candidate_snapshot SET gate_passed = 0 "
+                "WHERE gate_passed IS NULL"))
+        if "us_candidate_snapshot.ticker_labels" in added:
+            s.exec(text(  # type: ignore[call-arg]
+                "UPDATE us_candidate_snapshot SET ticker_labels = '[]' "
+                "WHERE ticker_labels IS NULL"))
+        for table in ("us_manual_plan_item", "us_position_lot"):
+            marker = f"{table}.stop_evidence_json"
+            if marker in added:
+                s.exec(text(  # type: ignore[call-arg]
+                    f"UPDATE {table} SET stop_evidence_json = '{{}}' "
+                    "WHERE stop_evidence_json IS NULL"))
         s.commit()
     return added
