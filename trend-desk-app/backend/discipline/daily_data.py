@@ -36,7 +36,7 @@ IDENTITY_FIELDS = ["tmId", "tickerName", "tickerSymbol", "asset", "asOfDate"]
 CANDIDATE_TREND_FIELDS = [
     "trendTemperatureCurr", "trendTemperaturePrev",
     "daysSinceTrendEntry", "trendPhaseCurr", "trendStrengthLocalCurr",
-    "trendStrengthLocalChange",
+    "trendStrengthLocalChange", "tickerLabels",
 ]
 CANDIDATE_FIELDS = [*IDENTITY_FIELDS, *CANDIDATE_TREND_FIELDS]
 STOCK_INDUSTRY_FIELDS = [
@@ -415,7 +415,7 @@ def _collect_trend(client, *, trade_date: str, approved_budget: float) -> dict:
                 "volatility_replaced_by_boiling": True,
                 "industry_temperature_embedded": True,
                 "change_log_available": change_log_available,
-                "collection_plan_version": "minimum-fields-v2",
+                "collection_plan_version": "minimum-fields-v3",
                 "cost_breakdown": realized["estimate_breakdown"],
                 "component_count_warnings": component_count_warnings,
             },

@@ -179,8 +179,6 @@ export default function UsManualDesk() {
     {overviewQ.isLoading && <div className="us-state">正在读取 H6 证据和人工台账…</div>}
     {overviewQ.isError && <ErrorBox error={overviewQ.error} />}
     {overview && <>
-      <ExecutionStateStrip overview={overview} funnel={funnel} />
-
       <section className="us-panel us-action-panel us-action-compact">
         <div className="us-panel-head"><div><small>NEXT ACTION</small><h2>{overview.next_step.title}</h2></div><span>{run?.as_of_date ? `信号日 ${run.as_of_date}` : "等待更新"}</span></div>
         <p className="us-next-detail">{overview.next_step.detail}</p>
@@ -209,6 +207,8 @@ export default function UsManualDesk() {
           {!!auditCandidates.length && <details className="us-candidate-audit"><summary>拒绝清单（{auditCandidates.length}）</summary>{auditCandidates.map(row => <CandidateRow key={row.candidate_id} candidate={row} onOpen={() => setSelectedCandidateId(row.candidate_id)} />)}</details>}
         </div>}
       </section>
+
+      <ExecutionStateStrip overview={overview} funnel={funnel} />
 
       {activePlan && <PlanCard plan={activePlan} activeRulesVersion={overview.capabilities.rules_version} lockMutation={lockMutation} selectedItemId={executionItemId} onSelectItem={openExecution} executionPrice={executionPrice} setExecutionPrice={setExecutionPrice} executionQuantity={executionQuantity} setExecutionQuantity={setExecutionQuantity} executionFee={executionFee} setExecutionFee={setExecutionFee} executionAt={executionAt} setExecutionAt={setExecutionAt} executionPreview={executionPreview} previewMutation={previewExecution} confirmMutation={confirmExecution} />}
 
@@ -365,12 +365,12 @@ function AccountOcrPanel({ overview, onRefresh }: { overview: UsManualOverview; 
 
 function CandidateRow({ candidate, onOpen }: { candidate: UsCandidate; onOpen: () => void }) {
   const isEtf = candidate.asset_type === "etf" || candidate.asset_type === "etf_observation";
-  return <button className={`us-candidate-row ${candidate.screen_status} anchor-${candidate.risk_anchor_status ?? "pending"}`} onClick={onOpen}>
+  return <button className={`us-candidate-row ${candidate.screen_status} anchor-${candidate.risk_anchor_status ?? "pending"}`} aria-label={`查看 ${candidate.ticker_symbol} 的筛选证据`} onClick={onOpen}>
     <span><b>{candidate.observation_rank ? `#${candidate.observation_rank} ` : ""}{candidate.ticker_symbol}{isEtf ? " · ETF" : ""}</b><small>{candidate.ticker_name ?? "—"}</small></span>
     <span><b>趋势相对强度 {oneDecimal(candidate.strength_local)}</b><small>节气 {candidate.trend_phase_curr ?? "—"}</small></span>
     <span><b>{isEtf ? `ETF 基准：${benchmarkStatusText(candidate.benchmark_status)}` : `${candidate.industry_name ?? "板块待补充"} · ${candidate.industry_temperature_curr ?? "—"}`}</b><small>右侧 {candidate.right_side_calendar_days ?? "—"} 天 · {candidate.ticker_labels?.join(" · ") || "无标签"}</small></span>
     <span><b>筛选：{selectionStatusText(candidate.screen_status)}</b><small>风险锚点：{riskStatusText(candidate.risk_anchor_status ?? "pending")}</small></span>
-    <i>查看证据 →</i>
+    <i aria-hidden="true">查看证据 →</i>
   </button>;
 }
 

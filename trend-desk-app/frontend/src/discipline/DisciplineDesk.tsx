@@ -124,7 +124,7 @@ export default function DisciplineDesk({
     <aside className="discipline-sidebar">
       <div className="discipline-brand">
         <span className="brand-mark">TD</span>
-        <div><b>Trend Desk</b><small>纪律交易台</small></div>
+        <div><b>Trend Desk</b><small>纪律先于观点</small></div>
       </div>
       <nav>{pages.filter(item => item.id !== "us" || usCapabilitiesQ.data?.enabled).map(item => <button
         key={item.id}
@@ -225,12 +225,12 @@ function TradingDesk({
   return <section data-testid="page-desk" className="discipline-page trading-desk">
     <div className="desk-hero">
       <div>
-        <small>ACTION FIRST / EVIDENCE ON DEMAND</small>
-        <h1>明日，只做清单里的事。</h1>
-        <p>卖出优先，买入受容量约束。点击任何一行查看完整规则证据。</p>
+        <small>DAILY DISCIPLINE DESK</small>
+        <h1>明日行动清单</h1>
+        <p>卖出优先，买入受容量约束；关键指标已前置，点击行可看决策详情。</p>
       </div>
       <div className={`next-step ${next.tone}`}>
-        <span>当前唯一下一步</span>
+        <span>下一步</span>
         <strong>{next.title}</strong>
         <small>{next.detail}</small>
       </div>
@@ -247,7 +247,7 @@ function TradingDesk({
     <div className="action-workbench">
       <section className="desk-panel action-ledger">
         <div className="panel-head loud">
-          <div><small>ONE ACTION LIST</small><h2>明日唯一行动清单</h2></div>
+          <div><small>A SHARE · PRIMARY</small><h2>行动清单</h2></div>
           <span>{plan?.status === "locked" ? "已锁定" : plan?.data_health.lockable ? "可锁定" : "等待闸门"}</span>
         </div>
         {items.length ? <div className="action-groups">
@@ -260,7 +260,7 @@ function TradingDesk({
 
       <aside className="desk-rail">
         <section className="desk-panel tally-card">
-          <div className="tally-title"><span>ACTION</span><b>行动摘要</b></div>
+          <div className="tally-title"><b>行动摘要</b></div>
           <Tally label="必须清仓" value={counts.sell_all ?? 0} tone="red" />
           <Tally label="分批止盈" value={counts.reduce ?? 0} tone="orange" />
           <Tally label="可以买入" value={counts.buy ?? 0} tone="green" />
@@ -268,7 +268,7 @@ function TradingDesk({
         </section>
         <SourceDeck dataset={dataset} hasAccount={!!plan?.portfolio_snapshot_id} loading={loading} />
         <section className="desk-panel cost-card">
-          <span>DATA COST</span>
+          <span>数据费用</span>
           <p>预计 <b className="mono">¥{(dataset?.estimated_cost ?? 0).toFixed(3)}</b></p>
           <p>实际 <b className="mono">{dataset?.actual_cost == null ? "待账单" : `¥${dataset.actual_cost.toFixed(3)}`}</b></p>
         </section>
@@ -288,7 +288,7 @@ function TradingDesk({
       <details className="vault-section selection-vault">
         <summary>
           <span className="vault-index">A</span>
-          <div><small>SELECTION EVIDENCE</small><b>候选池与拒绝证据</b></div>
+          <div><b>候选池与拒绝项</b></div>
           <div className="vault-counts">
             <i className="green">白 {selection.white_list?.length ?? 0}</i>
             <i className="yellow">观 {selection.watch_list?.length ?? 0}</i>
@@ -308,7 +308,7 @@ function TradingDesk({
       <details className="vault-section account-vault">
         <summary>
           <span className="vault-index">B</span>
-          <div><small>ACCOUNT & POSITIONS</small><b>账户与持仓更新</b></div>
+          <div><b>账户与持仓更新</b></div>
           <div className="account-summary">
             <strong>{plan?.portfolio_snapshot_id ? "已确认" : "待确认"}</strong>
             <span>{account ? `净值 ¥${formatCompact(account.nav)} · 现金 ¥${formatCompact(account.cash)}` : "从昨日台账与今日成交自动滚动"}</span>
@@ -332,7 +332,7 @@ function Tally({ label, value, tone }: { label: string; value: number; tone: str
 function SourceDeck({ dataset, hasAccount, loading }: { dataset?: DailyDatasetStatus; hasAccount: boolean; loading: boolean }) {
   const source = (name: string) => dataset?.source_status?.[name]?.status ?? "pending";
   return <section className="desk-panel source-deck">
-    <span>DATA HEALTH</span>
+    <span>数据状态</span>
     <SourceLine label="趋势动物" status={source("trend_animals")} detail={`${dataset?.trend_rows ?? 0} 行`} />
     <SourceLine label="Tushare" status={source("tushare")} detail={`${dataset?.market_rows ?? 0} 行`} />
     <SourceLine label="券商账户" status={hasAccount ? "ready" : "waiting"} detail={hasAccount ? "已确认" : "待确认"} />
@@ -361,13 +361,13 @@ function ActionGroup({
     key={item.item_id}
     className="action-row"
     data-side={item.side}
-    aria-label={`查看 ${item.name} 的完整证据`}
+    aria-label={`查看 ${item.name} 的决策详情`}
     onClick={() => onSelect({ kind: "action", item, candidate: candidateMap.get(bareCode(item.instrument_id)) })}
   >
     <span className="action-code"><b>{item.name}</b><small className="mono">{item.instrument_id}</small></span>
     <strong>{actionText(item)}</strong>
-    <span className="action-evidence">{actionEvidenceSummary(item)}</span>
-    <i>查看证据 →</i>
+    <ActionMetrics item={item} candidate={candidateMap.get(bareCode(item.instrument_id))} />
+    <i aria-hidden="true">›</i>
   </button>)}</div>;
   if (collapsible) return <details className={`action-group ${side}`}>
     <summary><span>{title}</span><b>{rows.length}</b><i>展开</i></summary>{content}
@@ -375,6 +375,28 @@ function ActionGroup({
   return <section className={`action-group ${side}`}>
     <header><span>{title}</span><b>{rows.length}</b></header>{content}
   </section>;
+}
+
+export function ActionMetrics({ item, candidate }: { item: DisciplinePlanItem; candidate?: DisciplineCandidate }) {
+  const evidence = item.rule_evidence ?? {};
+  const previous = candidate?.temperature_prev ?? evidenceValue(evidence, "temperature_prev");
+  const current = candidate?.temperature_curr ?? evidenceValue(evidence, "temperature_curr");
+  const strength = candidate?.strength ?? numericEvidenceValue(evidence, "strength");
+  const strengthChange = candidate?.strength_change ?? evidenceValue(evidence, "strength_change");
+  const phase = candidate?.phase ?? evidenceValue(evidence, "phase");
+  const price = candidate?.price ?? numericEvidenceValue(evidence, "price");
+  const tags = decisionTags(item, candidate);
+  return <span className="action-metrics" aria-label="关键指标">
+    <Metric label="温度" value={`${previous ?? "—"}→${current ?? "—"}`} />
+    <Metric label="强度" value={`${formatNumber(strength)}${strengthChange ? ` ${strengthChange}` : ""}`} />
+    <Metric label="节气" value={String(phase ?? "—")} />
+    <Metric label="价格" value={price == null ? "—" : `¥${formatNumber(price)}`} />
+    <Metric label="标签" value={tags.join(" · ") || "—"} wide />
+  </span>;
+}
+
+function Metric({ label, value, wide = false }: { label: string; value: string; wide?: boolean }) {
+  return <span className={`action-metric${wide ? " wide" : ""}`}><small>{label}</small><b>{value}</b></span>;
 }
 
 function CandidateLane({
@@ -391,12 +413,15 @@ function CandidateLane({
     {rows.length ? <div>{rows.map((row, index) => <button
       key={`${row.code}-${index}`}
       onClick={() => onSelect({ kind: "candidate", candidate: row, group })}
-      aria-label={`查看 ${row.name} 的筛选证据`}
+      aria-label={`查看 ${row.name} 的筛选详情`}
     >
       <span className="candidate-identity"><b>{row.name}</b><small className="mono">{row.code}</small></span>
       <span className="candidate-primary"><b>{row.temperature_prev ?? "—"}→{row.temperature_curr ?? "—"}</b><small>节气 {row.phase ?? "—"}</small></span>
       <span className="candidate-primary"><b>强 {formatNumber(row.strength)}</b><small>右侧 {row.right_side_days == null ? "—" : `${row.right_side_days}日`}</small></span>
-      <strong className="candidate-decision" data-reason={row.capacity_reason ?? (row.failed_rules?.length ? "failed" : "passed")}>{candidateDecision(row)}</strong>
+      <span className="candidate-decision-wrap">
+        <strong className="candidate-decision" data-reason={row.capacity_reason ?? (row.failed_rules?.length ? "failed" : "passed")}>{candidateDecision(row)}</strong>
+        <small>{row.tags?.join(" · ") || "无趋势标签"}</small>
+      </span>
       <span className="candidate-facts">
         <span><small>价</small><b>{formatNumber(row.price)}</b></span>
         <span><small>额</small><b>{formatYi(row.amount_yi)}</b></span>
@@ -424,7 +449,7 @@ function DetailDrawer({ payload, onClose }: { payload: DrawerPayload; onClose: (
   return <div className="drawer-layer" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <aside className={`evidence-drawer ${tone}`} role="dialog" aria-modal="true" aria-labelledby="drawer-title">
       <header>
-        <div><small>{item ? "ACTION EVIDENCE" : "SELECTION EVIDENCE"}</small><h2 id="drawer-title">{title}</h2><span className="mono">{code}</span></div>
+        <div><small>{item ? "行动详情" : "筛选详情"}</small><h2 id="drawer-title">{title}</h2><span className="mono">{code}</span></div>
         <button className="drawer-close" onClick={onClose} aria-label="关闭详情">×</button>
       </header>
       <div className="drawer-body">
@@ -438,13 +463,28 @@ function DetailDrawer({ payload, onClose }: { payload: DrawerPayload; onClose: (
           <h3>未通过的纪律</h3>
           <ul>{candidate.failed_rules.map((evidence, index) => <li key={index}>{ruleReason(evidence)}</li>)}</ul>
         </section> : candidate && <section className="drawer-section pass-section"><h3>筛选结论</h3><p>{candidateReasons(candidate).join("；")}</p></section>}
-        {item && <EvidenceSection title="行动规则证据" data={item.rule_evidence} />}
-        {item && <EvidenceSection title="数据日期" data={item.source_dates} />}
-        {item && <EvidenceSection title="数据来源" data={item.data_sources} />}
+        {item && <DecisionSummary item={item} candidate={candidate} />}
+        {item && <details className="drawer-audit">
+          <summary>审计信息</summary>
+          <EvidenceSection title="数据日期" data={item.source_dates} />
+          <EvidenceSection title="数据来源" data={item.data_sources} />
+        </details>}
       </div>
-      <footer><span>ESC 关闭</span><b>结论来自锁定纪律与已保存证据</b></footer>
+      <footer><span>ESC 关闭</span></footer>
     </aside>
   </div>;
+}
+
+function DecisionSummary({ item, candidate }: { item: DisciplinePlanItem; candidate?: DisciplineCandidate }) {
+  const tags = decisionTags(item, candidate);
+  const facts = [
+    ["动作", sideLabel[item.side] ?? item.side],
+    ["目标", actionText(item)],
+    ["标签", tags.join(" · ") || "—"],
+  ];
+  return <section className="drawer-section decision-summary"><h3>决策摘要</h3><dl>
+    {facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+  </dl></section>;
 }
 
 function CandidateFacts({ row }: { row: DisciplineCandidate }) {
@@ -926,9 +966,35 @@ function actionText(item: DisciplinePlanItem) {
   return "继续持有";
 }
 
-function actionEvidenceSummary(item: DisciplinePlanItem) {
-  const keys = Object.keys(item.rule_evidence ?? {}).filter(key => !["source", "sources"].includes(key)).slice(0, 3);
-  return keys.length ? keys.map(evidenceLabel).join(" · ") : "完整证据已保存";
+function evidenceValue(data: unknown, key: string): string | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const record = data as Record<string, unknown>;
+  const direct = record[key];
+  if (["string", "number"].includes(typeof direct)) return String(direct);
+  for (const value of Object.values(record)) {
+    if (!value || typeof value !== "object") continue;
+    const nested = Array.isArray(value)
+      ? value.map(entry => evidenceValue(entry, key)).find(Boolean)
+      : evidenceValue(value, key);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+function numericEvidenceValue(data: unknown, key: string): number | undefined {
+  const value = evidenceValue(data, key);
+  if (value == null || value.trim() === "") return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function decisionTags(item: DisciplinePlanItem, candidate?: DisciplineCandidate) {
+  const evidence = item.rule_evidence ?? {};
+  const saved = Array.isArray(evidence.tags) ? evidence.tags : [];
+  const tags = [...(candidate?.tags ?? []), ...saved]
+    .map(value => String(value).trim())
+    .filter(Boolean);
+  return [...new Set(tags)].slice(0, 4);
 }
 
 function candidateReasons(row: DisciplineCandidate) {

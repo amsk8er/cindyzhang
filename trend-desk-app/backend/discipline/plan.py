@@ -298,15 +298,17 @@ def generate_plan(s: Session, payload: dict, *, commit: bool = True) -> dict:
     items: list[TradePlanItem] = []
     for p, d in exit_rows:
         code = _norm_code(p.get("code") or p.get("instrument_id"))
+        sig = signals.get(_code_key(code)) or {}
+        evidence = {**d["evidence"], "tags": sig.get("tags") or [],
+                    "phase": sig.get("phase"), "price": sig.get("price")}
         item = TradePlanItem(
             plan_id=plan_id, instrument_id=code, name=p.get("name") or code,
             asset_type=p.get("asset_type") or "stock", side=d["action"],
             target_shares=d["target_shares"], reduce_fraction=d["reduce_fraction"],
-            priority=d["priority"], rule_evidence=d["evidence"], source_dates=dates,
+            priority=d["priority"], rule_evidence=evidence, source_dates=dates,
             data_sources=payload.get("source_modes") or {},
         )
         s.add(item); s.flush(); items.append(item)
-        sig = signals.get(_code_key(code)) or {}
         s.add(DailyExitSignal(
             plan_id=plan_id, instrument_id=code, signal_date=signal_date, execute_date=execute_date,
             danger=bool(sig.get("danger")),
@@ -378,6 +380,7 @@ def generate_plan(s: Session, payload: dict, *, commit: bool = True) -> dict:
         estimated_fee = float(sizing["estimated_fee"] or 0)
         remaining_cash = round(remaining_cash - gross - estimated_fee, 2)
         evidence = {"checks": c["evidence"], "capacity": cap.as_dict(),
+                    "tags": c.get("tags") or [],
                     "ranking": {"strength": c.get("strength"), "amount_yi": c.get("amount_yi"),
                                 "overlap_exposure": c.get("overlap_exposure", 0),
                                 "selection_rank": c.get("selection_rank")},

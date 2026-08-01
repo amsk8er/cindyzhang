@@ -215,6 +215,7 @@ export interface DisciplineCandidate {
   code: string; name: string; asset_type: string; eligible: boolean; shadow: boolean;
   price?: number; temperature_prev?: string; temperature_curr?: string; phase?: string;
   strength?: number; strength_change?: string | null; amount_yi?: number;
+  tags?: string[] | null;
   float_market_cap_yi?: number; aum_yi?: number;
   right_side_days?: number; capacity_reason?: string;
   selection_rank?: number; selected_rank?: number; replaced_by?: string;

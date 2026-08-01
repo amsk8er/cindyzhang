@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import date, datetime, timedelta
 from uuid import uuid4
 
@@ -67,6 +68,25 @@ def _asset_type(code: str | None, asset: str | None) -> str:
     return "etf" if asset == "ETF基金" or _bare(code).startswith(("15", "16", "51", "55", "56", "58")) else "stock"
 
 
+def _snapshot_tags(row: TrendDailySnapshot) -> list[str]:
+    """Keep source labels visible without inventing UI-only categories."""
+    raw = row.raw_payload or {}
+    values: list[object] = []
+    for key in ("tickerLabels", "tags"):
+        value = raw.get(key)
+        if isinstance(value, list):
+            values.extend(value)
+        elif value is not None:
+            values.extend(re.split(r"[;,，、|]+", str(value)))
+    if row.danger:
+        values.append("危险信号")
+    if row.boiling:
+        values.append("沸")
+    if row.champagne:
+        values.append("开香槟")
+    return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+
+
 def _fallback_next_day(trade_date: str) -> str:
     current = date.fromisoformat(trade_date) + timedelta(days=1)
     while current.weekday() >= 5:
@@ -109,6 +129,7 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
             candidates.append({
                 "code": row.code, "name": row.name, "asset_type": asset_type,
                 "data_source": "trend_api", "permission": True,
+                "tags": _snapshot_tags(row),
                 "temperature_prev": row.temperature_prev,
                 "temperature_curr": row.temperature_curr,
                 "phase": row.phase,
@@ -163,6 +184,7 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
         signals.append({
             "code": row.code, "name": row.name,
             "asset_type": _asset_type(row.code, row.asset),
+            "tags": _snapshot_tags(row),
             "temperature_prev": row.temperature_prev,
             "temperature_curr": row.temperature_curr,
             "strength": row.strength, "strength_change": row.strength_change,
@@ -232,7 +254,9 @@ def ensure_signal_plan(s: Session, dataset_id: str) -> dict:
     s.add(plan); s.flush()
     for signal in ctx["signals"]:
         decision = decide_exit(shares=10_000, signal=signal).as_dict()
-        evidence = dict(decision["evidence"]); evidence["signal_only"] = True
+        evidence = dict(decision["evidence"])
+        evidence.update({"signal_only": True, "tags": signal.get("tags") or [],
+                         "phase": signal.get("phase"), "price": signal.get("price")})
         s.add(TradePlanItem(
             plan_id=plan_id, instrument_id=signal["code"], name=signal["name"],
             asset_type=signal["asset_type"], side=decision["action"],
@@ -274,7 +298,8 @@ def ensure_signal_plan(s: Session, dataset_id: str) -> dict:
             plan_id=plan_id, instrument_id=candidate["code"], name=candidate.get("name") or candidate["code"],
             asset_type=candidate["asset_type"], side="buy", target_shares=None,
             target_weight=None, priority=3,
-            rule_evidence={"checks": candidate["evidence"], "signal_only": True},
+            rule_evidence={"checks": candidate["evidence"], "signal_only": True,
+                           "tags": candidate.get("tags") or []},
             source_dates=source_dates,
             data_sources={"trend": dataset.source_mode, "market": "tushare", "account": "waiting"},
         ))
