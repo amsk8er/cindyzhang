@@ -122,7 +122,7 @@ function Desk() {
   const current = batches?.find((b) => b.batch_id === batchId);
 
   return (
-    <div style={{ padding: 14 }}>
+    <div className="app-frame">
       {/* 纪律台内已收纳二级工具；离开纪律台后才显示顶层返回器。 */}
       {view !== "discipline" && <div className="toolbar-l" style={{ marginBottom: 10, gap: 6 }}>
         <button

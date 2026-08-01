@@ -27,6 +27,12 @@ body {
   color: var(--ink);
 }
 
+.app-frame { padding: 14px; }
+
+@media (max-width: 560px) {
+  .app-frame { padding: 0; }
+}
+
 .access-screen {
   min-height: 100vh;
   display: grid;
