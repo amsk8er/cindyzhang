@@ -26,6 +26,15 @@ def evaluate_candidate(candidate: dict) -> dict:
     shadow = asset == "stock" and (code.startswith("300") or code.startswith("301") or code.startswith("688"))
     permission = bool(c.get("permission", not shadow)) and not shadow
     tests.append(_evidence("permission", permission, permission, src))
+    if "trend_data_current" in c:
+        trend_current = bool(c.get("trend_data_current"))
+        tests.append(_evidence(
+            "trend_data_current", c.get("trend_as_of_date"), trend_current,
+            "trend_animals",
+        ))
+    if "suspended" in c:
+        not_suspended = not bool(c.get("suspended"))
+        tests.append(_evidence("not_suspended", c.get("suspended"), not_suspended, "tushare"))
     prev = _value(c, "temperature_prev", "trend_temperature_prev")
     curr = _value(c, "temperature_curr", "temperature_status")
     warm_hot = prev == "温" and curr == "热"

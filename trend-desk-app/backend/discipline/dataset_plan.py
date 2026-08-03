@@ -129,6 +129,9 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
             candidates.append({
                 "code": row.code, "name": row.name, "asset_type": asset_type,
                 "data_source": "trend_api", "permission": True,
+                "trend_as_of_date": row.as_of_date,
+                "trend_data_current": row.as_of_date == dataset.trade_date,
+                "suspended": bool(fact.suspended) if fact else False,
                 "tags": _snapshot_tags(row),
                 "temperature_prev": row.temperature_prev,
                 "temperature_curr": row.temperature_curr,
@@ -176,7 +179,7 @@ def dataset_context(s: Session, dataset_id: str) -> dict:
     signals: list[dict] = []
     for tm_id in members.get("holding", []):
         row = snap_by_tm.get(tm_id)
-        if row is None or not row.code:
+        if row is None or not row.code or row.as_of_date != dataset.trade_date:
             continue
         api_volatility = bool((dataset.capability_flags or {}).get("volatility_supported"))
         volatility_up = (row.volatility_up if api_volatility and row.volatility_up is not None

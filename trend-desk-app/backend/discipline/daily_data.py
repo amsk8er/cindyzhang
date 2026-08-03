@@ -219,7 +219,16 @@ def _daily_cost_estimate(
 
 def _validate_direct_components(
     *, combo_name: str, rows: list[dict], trade_date: str,
-) -> None:
+) -> dict[int, str]:
+    """Validate current combo membership and return legitimate older row dates.
+
+    ``getComponentTicker`` is a current membership response because the parent
+    combo itself has already been checked against ``trade_date``. A suspended
+    constituent can still carry its own last market-data date in ``asOfDate``;
+    treating that instrument date as the membership date blocks the whole
+    current combo. Keep the older date for downstream snapshot auditing while
+    continuing to reject malformed and future dates.
+    """
     expected_asset = "A股" if COMBOS[combo_name] == "warm_to_hot_stock" else "ETF基金"
     invalid = [
         {
@@ -237,16 +246,34 @@ def _validate_direct_components(
             "nested_components_require_expansion",
             f"{combo_name} 直接成分含非基础品种，已停止以避免 all_basic=1 扩展计费：{invalid}",
         )
-    if any(row.get("asOfDate") != trade_date for row in rows):
-        raise TrendAnimalsError("data_stale", f"{combo_name} 成分包含非 {trade_date} 数据")
+    stale_dates: dict[int, str] = {}
+    target = date.fromisoformat(trade_date)
+    for row in rows:
+        actual = row.get("asOfDate")
+        try:
+            actual_day = date.fromisoformat(str(actual))
+        except (TypeError, ValueError):
+            raise TrendAnimalsError(
+                "api_contract_error",
+                f"{combo_name} 成分 tmId={row.get('tmId')} 缺少有效 asOfDate",
+            )
+        if actual_day > target:
+            raise TrendAnimalsError(
+                "api_contract_error",
+                f"{combo_name} 成分 tmId={row.get('tmId')} 日期晚于 {trade_date}",
+            )
+        if actual_day < target:
+            stale_dates[int(row["tmId"])] = actual_day.isoformat()
     tm_ids = [int(row["tmId"]) for row in rows]
     if len(tm_ids) != len(set(tm_ids)):
         raise TrendAnimalsError("api_contract_error", f"{combo_name} 成分返回重复 tmId")
+    return stale_dates
 
 
 def _fetch_snapshot_batch(
     client, *, tm_ids: list[int], fields: list[str],
     trade_date: str, label: str,
+    allowed_stale_dates: dict[int, str] | None = None,
 ) -> list[dict]:
     if not tm_ids:
         return []
@@ -259,8 +286,16 @@ def _fetch_snapshot_batch(
         raise TrendAnimalsError("missing_required_fields", f"{label}快照缺少 tmId：{missing}")
     if len(by_tm) != len(rows):
         raise TrendAnimalsError("api_contract_error", f"{label}快照存在缺失或重复 tmId")
-    if any(row.get("asOfDate") != trade_date for row in rows):
-        raise TrendAnimalsError("data_stale", f"{label}快照包含非 {trade_date} 数据")
+    allowed_stale_dates = allowed_stale_dates or {}
+    invalid_dates = [
+        {"tmId": int(row["tmId"]), "asOfDate": row.get("asOfDate")}
+        for row in rows
+        if row.get("asOfDate") != trade_date
+        and row.get("asOfDate") != allowed_stale_dates.get(int(row["tmId"]))
+    ]
+    if invalid_dates:
+        raise TrendAnimalsError(
+            "data_stale", f"{label}快照包含未经当日组合确认的非 {trade_date} 数据：{invalid_dates}")
     return rows
 
 
@@ -324,6 +359,8 @@ def _collect_trend(client, *, trade_date: str, approved_budget: float) -> dict:
     components: dict[str, list[dict]] = {}
     memberships: list[dict] = []
     component_count_warnings: list[dict] = []
+    stale_component_dates: dict[int, str] = {}
+    stale_component_rows: list[dict] = []
     for name, combo in combos.items():
         # 温转热榜单预期直接返回基础品种；不用 all_basic=1，防止递归展开产生隐性行费。
         rows = client.get_components(int(combo["tmId"]), all_basic=False)
@@ -331,7 +368,15 @@ def _collect_trend(client, *, trade_date: str, approved_budget: float) -> dict:
             raise TrendAnimalsError("api_contract_error", f"{name} 成分 data 不是数组")
         if counts[name] and not rows:
             raise TrendAnimalsError("missing_required_fields", f"{name} 返回空成分")
-        _validate_direct_components(combo_name=name, rows=rows, trade_date=trade_date)
+        stale_dates = _validate_direct_components(
+            combo_name=name, rows=rows, trade_date=trade_date)
+        stale_component_dates.update(stale_dates)
+        stale_component_rows.extend({
+            "combo": name,
+            "tmId": int(row["tmId"]),
+            "tickerSymbol": row.get("tickerSymbol"),
+            "asOfDate": stale_dates[int(row["tmId"])],
+        } for row in rows if int(row["tmId"]) in stale_dates)
         if len(rows) != counts[name]:
             component_count_warnings.append({
                 "combo": name,
@@ -387,6 +432,7 @@ def _collect_trend(client, *, trade_date: str, approved_budget: float) -> dict:
     for label, ids, fields in batches:
         for raw in _fetch_snapshot_batch(
             client, tm_ids=ids, fields=fields, trade_date=trade_date, label=label,
+            allowed_stale_dates=stale_component_dates,
         ):
             tm_id = int(raw["tmId"])
             merged[tm_id] = {**merged.get(tm_id, {}), **raw}
@@ -418,6 +464,7 @@ def _collect_trend(client, *, trade_date: str, approved_budget: float) -> dict:
                 "collection_plan_version": "minimum-fields-v3",
                 "cost_breakdown": realized["estimate_breakdown"],
                 "component_count_warnings": component_count_warnings,
+                "stale_component_rows": stale_component_rows,
             },
             "requested_fields": requested_fields}
 
@@ -453,7 +500,8 @@ def _persist_trend(s: Session, dataset: DailyDataset, payload: dict) -> None:
             volatility_up=None,
             market_cap_yi=float(raw["marketCap"]) if isinstance(raw.get("marketCap"), (int, float)) else None,
             amount_yi=float(raw["amount1d"]) if isinstance(raw.get("amount1d"), (int, float)) else None,
-            as_of_date=dataset.trade_date, raw_payload=raw, payload_hash=_hash_payload(raw),
+            as_of_date=str(raw.get("asOfDate") or dataset.trade_date),
+            raw_payload=raw, payload_hash=_hash_payload(raw),
         ))
     dedup: set[tuple[str, int]] = set()
     for item in payload["memberships"]:
@@ -496,6 +544,11 @@ def missing_selection_fact_fields(
             continue
         code = _bare(snapshot.code)
         fact = facts.get(code) or {}
+        if fact.get("suspended") is True:
+            # Suspended instruments legitimately have no same-day price,
+            # turnover, or daily-basic row. They remain auditable members but
+            # are rejected by the candidate gate instead of blocking the batch.
+            continue
         required = (
             ("close", "amount_yi", "fund_size_yi")
             if membership.membership_type == "warm_to_hot_etf"
