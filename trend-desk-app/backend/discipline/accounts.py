@@ -56,7 +56,8 @@ def resolve_ready_dataset(s: Session, trade_date: str) -> DailyDataset | None:
 
 def confirm_ocr_positions(s: Session, *, batch_id: str,
                           position_ids: list[int] | None = None,
-                          nav: float | None = None, cash: float | None = None) -> dict:
+                          nav: float | None = None, cash: float | None = None,
+                          trend_client=None) -> dict:
     batch = s.get(Batch, batch_id)
     if batch is None:
         raise KeyError(batch_id)
@@ -88,12 +89,16 @@ def confirm_ocr_positions(s: Session, *, batch_id: str,
                     position.code = code_by_name[_normal_name(position.name)]
                     position.code_source = "trend_api"
                     s.add(position)
-        missing = [p.name for p in positions if not p.code]
+        missing = [p.name for p in positions if not _bare_code(p.code)]
         if missing:
             raise ValueError("unmapped_positions:" + ",".join(missing))
         if any(p.shares < 0 for p in positions):
             raise ValueError("invalid_position_shares")
-
+        holding_reconciliation = None
+        if dataset is not None and trend_client is not None:
+            from backend.discipline.daily_data import reconcile_account_holding_codes
+            holding_reconciliation = reconcile_account_holding_codes(
+                s, dataset=dataset, positions=positions, trend_client=trend_client)
         # A broker position screenshot is a full account snapshot, not a new lot
         # event.  Aggregate duplicate OCR rows by instrument before reconciling.
         account_rows: dict[str, dict] = {}
@@ -207,6 +212,7 @@ def confirm_ocr_positions(s: Session, *, batch_id: str,
             "confirmed_at": now.isoformat(),
             "batch_trade_date": batch.date,
             "signal_trade_date": signal_date,
+            "holding_reconciliation": holding_reconciliation,
             "plan": None,
             "message": None,
         }
@@ -262,6 +268,12 @@ def confirm_ocr_positions(s: Session, *, batch_id: str,
                     )
                 else:
                     out["message"] = f"持仓已确认，可执行计划已生成（{signal_date}）。"
+                if holding_reconciliation and holding_reconciliation["backfilled"]:
+                    codes = "、".join(holding_reconciliation["codes"])
+                    out["message"] += (
+                        f"已发现收藏夹漏掉 {holding_reconciliation['backfilled']} 项"
+                        f"实际持仓（{codes}），并补齐趋势温度与强度。"
+                    )
             else:
                 out["message"] = (
                     f"持仓已确认，但没有就绪的每日数据集，无法生成可执行计划。"

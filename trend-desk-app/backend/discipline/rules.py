@@ -8,8 +8,9 @@ from pathlib import Path
 
 RULES_VERSION = "v1.5"
 EFFECTIVE_FROM = "2026-07-16"
+_DEFAULT_SOURCE = Path(__file__).resolve().parent / "discipline-v1.5.md"
 SOURCE_PATH = Path(
-    os.getenv("DISCIPLINE_RULES_SOURCE_PATH", "discipline-v1.5.md")
+    os.getenv("DISCIPLINE_RULES_SOURCE_PATH", str(_DEFAULT_SOURCE))
 ).expanduser()
 
 RULES = {
@@ -78,9 +79,19 @@ def canonical_rules_json() -> str:
 RULES_HASH = hashlib.sha256(canonical_rules_json().encode("utf-8")).hexdigest()
 
 
+def strip_frontmatter(text: str) -> str:
+    """去掉 YAML frontmatter，按原始字节返回正文；无 frontmatter 时原样返回。"""
+    if text.startswith("---"):
+        parts = text.split("\n---", 2)
+        if len(parts) >= 2:
+            return parts[-1].lstrip("\n")
+    return text
+
+
 def source_hash() -> str | None:
-    """规则原文审计哈希；源文件不可读时不伪造。"""
+    """规则投影文件正文（不含 frontmatter）审计哈希；源文件不可读时不伪造。"""
     try:
-        return hashlib.sha256(SOURCE_PATH.read_bytes()).hexdigest()
+        text = SOURCE_PATH.read_text(encoding="utf-8")
     except OSError:
         return None
+    return hashlib.sha256(strip_frontmatter(text).encode("utf-8")).hexdigest()

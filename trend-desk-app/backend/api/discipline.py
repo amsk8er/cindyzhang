@@ -34,8 +34,12 @@ from backend.discipline.dataset_plan import latest_plan_for_date
 from backend.discipline.day_card import build_day_card
 from backend.discipline.plan import ensure_active_version, generate_plan, lock_plan, serialize_plan
 from backend.discipline.review import generate_review
+from backend.analysis.industry_heat import report as industry_heat_report
+from backend.analysis.industry_heat import refresh as refresh_industry_heat
+from backend.decision_events import append_decision_event
 from backend.engine import engine
 from backend.trend_animals.client import TrendAnimalsClient
+from backend.trend_animals.errors import TrendAnimalsError
 from backend.llm import get_client
 from backend.pipeline.nodes.positions import (
     get_positions_status, load_position_prompt, schedule_positions_run,
@@ -44,11 +48,41 @@ from backend.pipeline.nodes.positions import (
 router = APIRouter(prefix="/api/discipline", tags=["discipline"])
 
 
+def _record_execution_events(session: Session, result: dict) -> None:
+    """Mirror confirmed broker facts into the cross-market audit journal."""
+    audit = result.get("import") or {}
+    for execution in result.get("executions") or []:
+        execution_id = execution.get("execution_id")
+        append_decision_event(session, {
+            "idempotency_key": f"discipline:execution_confirmed:{execution_id}",
+            "trade_date": execution.get("trade_date"),
+            "market": "a_share",
+            "event_type": "execution_confirmed",
+            "instrument_id": execution.get("instrument_id"),
+            "plan_id": audit.get("plan_id"),
+            "reason_code": "broker_import_confirmed",
+            "payload_json": {
+                "execution_id": execution_id,
+                "import_id": audit.get("import_id"),
+                "side": execution.get("side"),
+                "shares": execution.get("shares"),
+                "price": execution.get("price"),
+            },
+        })
+
+
 def _http_error(exc: Exception):
     if isinstance(exc, KeyError):
         raise HTTPException(404, "not_found")
     if isinstance(exc, ValueError):
         raise HTTPException(422, str(exc))
+    if isinstance(exc, TrendAnimalsError):
+        status = 409 if exc.code in {"confirmation_required", "data_stale"} else 422
+        if exc.code in {"not_configured", "disabled"}:
+            status = 503
+        elif exc.code in {"upstream_error", "rate_limited"}:
+            status = 502
+        raise HTTPException(status, {"code": exc.code, "message": exc.message})
     raise exc
 
 
@@ -159,11 +193,87 @@ def day_card_by_date(trade_date: str, verbose: bool = False):
         return build_day_card(s, trade_date=trade_date, verbose=verbose)
 
 
+@router.get("/industry-heat")
+def industry_heat(trade_date: str | None = None, limit: int = 100):
+    """行业主线雷达；只读本地快照，GET 不触发任何外部调用。"""
+    with Session(engine) as s:
+        return industry_heat_report(s, trade_date=trade_date, limit=limit)
+
+
+@router.post("/industry-heat/{trade_date}/wind-refresh")
+def industry_heat_wind_refresh(
+    trade_date: str, top_n: int = Body(default=8, embed=True),
+):
+    """仅重跑派生热度与 Top-N Wind 验证，不重复请求趋势动物。"""
+    try:
+        with Session(engine) as s:
+            dataset = get_dataset_by_date(s, trade_date)
+            result = refresh_industry_heat(
+                s, dataset.dataset_id, use_wind=True,
+                top_n=max(5, min(int(top_n), 10)),
+            )
+            report = industry_heat_report(s, trade_date=trade_date, limit=100)
+            return {**report, "refresh": result}
+    except Exception as exc:
+        _http_error(exc)
+
+
 @router.post("/plan/generate")
 def plan_generate(payload: dict = Body(...)):
     try:
         with Session(engine) as s:
-            return generate_plan(s, payload)
+            result = generate_plan(s, payload)
+            append_decision_event(s, {
+                "idempotency_key": f"discipline:plan_generated:{result['plan_id']}",
+                "trade_date": result["signal_date"],
+                "market": "a_share",
+                "event_type": "plan_generated",
+                "plan_id": result["plan_id"],
+                "discipline_version": result.get("discipline_version"),
+                "dataset_id": result.get("dataset_id"),
+                "facts_hash": result.get("input_hash") or result.get("rules_hash"),
+                "payload_json": {
+                    "execute_date": result.get("execute_date"),
+                    "plan_stage": result.get("plan_stage"),
+                    "status": result.get("status"),
+                },
+            })
+            selection = result.get("selection") or result.get("selection_snapshot") or {}
+            for candidate in selection.get("rejected") or []:
+                instrument_id = str(candidate.get("code") or candidate.get("instrument_id") or "").strip()
+                if not instrument_id:
+                    continue
+                append_decision_event(s, {
+                    "idempotency_key": (
+                        f"discipline:candidate_excluded:{result['plan_id']}:{instrument_id}"
+                    ),
+                    "trade_date": result["signal_date"],
+                    "market": "a_share",
+                    "event_type": "candidate_excluded",
+                    "instrument_id": instrument_id,
+                    "plan_id": result["plan_id"],
+                    "reason_code": "selection_rule_failed",
+                    "discipline_version": result.get("discipline_version"),
+                    "dataset_id": result.get("dataset_id"),
+                    "payload_json": {
+                        "failed_rules": candidate.get("failed_rules") or [],
+                        "name": candidate.get("name"),
+                    },
+                })
+            health_errors = (result.get("data_health") or {}).get("errors") or []
+            if health_errors:
+                append_decision_event(s, {
+                    "idempotency_key": f"discipline:risk_blocked:{result['plan_id']}:data_health",
+                    "trade_date": result["signal_date"],
+                    "market": "a_share",
+                    "event_type": "risk_blocked",
+                    "plan_id": result["plan_id"],
+                    "reason_code": "data_health_blocked",
+                    "discipline_version": result.get("discipline_version"),
+                    "dataset_id": result.get("dataset_id"),
+                    "payload_json": {"errors": health_errors},
+                })
+            return result
     except Exception as exc:
         _http_error(exc)
 
@@ -199,10 +309,11 @@ def positions_import_status(batch_id: str):
 @router.post("/positions/{batch_id}/confirm")
 def positions_confirm(batch_id: str, payload: dict = Body(default_factory=dict)):
     try:
-        with Session(engine) as s:
+        with TrendAnimalsClient() as trend_client, Session(engine) as s:
             result = confirm_ocr_positions(
                 s, batch_id=batch_id, position_ids=payload.get("position_ids"),
-                nav=payload.get("nav"), cash=payload.get("cash"))
+                nav=payload.get("nav"), cash=payload.get("cash"),
+                trend_client=trend_client)
             from backend.discipline.automation import maybe_finalize_after_input
             automation = maybe_finalize_after_input(
                 s,
@@ -291,6 +402,7 @@ def broker_confirm(import_id: int):
     try:
         with Session(engine) as s:
             result = confirm_import(s, import_id)
+            _record_execution_events(s, result)
             from backend.discipline.automation import maybe_finalize_after_input
             trade_dates = sorted({
                 str(row.get("trade_date") or "") for row in result.get("executions", [])
@@ -370,6 +482,7 @@ def executions_ocr_confirm(batch_id: str, payload: dict = Body(default_factory=d
             if audit.anomaly_rows and payload.get("accept_valid_rows_only") is not True:
                 raise ValueError("execution_anomalies_require_acknowledgement")
             result = confirm_import(s, audit.import_id)
+            _record_execution_events(s, result)
             from backend.discipline.automation import maybe_finalize_after_input
             automation = maybe_finalize_after_input(
                 s,
@@ -390,6 +503,21 @@ def trading_day_no_execution(trade_date: str, payload: dict = Body(default_facto
     try:
         with Session(engine) as s:
             result = confirm_no_execution(s, trade_date, payload.get("note"))
+            plan = s.exec(select(TradePlan).where(
+                TradePlan.execute_date == trade_date,
+            ).order_by(TradePlan.created_at.desc())).first()
+            append_decision_event(s, {
+                "idempotency_key": f"discipline:no_execution:{trade_date}",
+                "trade_date": trade_date,
+                "market": "a_share",
+                "event_type": "no_trade_confirmed",
+                "plan_id": plan.plan_id if plan else None,
+                "reason_code": "manual_confirmation",
+                "note": payload.get("note"),
+                "discipline_version": plan.discipline_version if plan else None,
+                "dataset_id": plan.dataset_id if plan else None,
+                "payload_json": {"confirmation_id": result.get("confirmation_id")},
+            })
             from backend.discipline.automation import maybe_finalize_after_input
             automation = maybe_finalize_after_input(
                 s, trade_date=trade_date, trigger="no_execution_confirmation",
@@ -443,7 +571,25 @@ def ledger_status_get(trade_date: str | None = None):
 def review(plan_id: str):
     try:
         with Session(engine) as s:
-            return generate_review(s, plan_id)
+            result = generate_review(s, plan_id)
+            plan = s.get(TradePlan, plan_id)
+            append_decision_event(s, {
+                "idempotency_key": f"discipline:review_completed:{result['review_id']}",
+                "trade_date": result["trade_date"],
+                "market": "a_share",
+                "event_type": "review_completed",
+                "plan_id": plan_id,
+                "discipline_version": plan.discipline_version if plan else None,
+                "dataset_id": plan.dataset_id if plan else None,
+                "reason_code": result.get("discipline_result"),
+                "payload_json": {
+                    "review_id": result.get("review_id"),
+                    "discipline_score": result.get("discipline_score"),
+                    "plan_completion_rate": result.get("plan_completion_rate"),
+                    "violations": result.get("violations") or [],
+                },
+            })
+            return result
     except Exception as exc:
         _http_error(exc)
 

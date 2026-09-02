@@ -12,6 +12,7 @@ from backend.discipline.automation import automation_status, run_automation
 from backend.discipline.daily_data import china_trade_date
 from backend.engine import engine
 from backend.notify.email import deliver_email
+from backend.api.okx_monitor import run_watchdog
 
 router = APIRouter(prefix="/api/automation", tags=["automation"])
 
@@ -29,6 +30,8 @@ def tick(
 ):
     _verify_automation_key(x_automation_key)
     with Session(engine) as session:
+        if payload.get("stage") == "okx_monitor_watchdog":
+            return run_watchdog(session)
         return run_automation(
             session,
             stage=payload.get("stage"),

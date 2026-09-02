@@ -200,7 +200,7 @@ class DailyDataset(SQLModel, table=True):
     next_retry_at: Optional[datetime] = None
     estimated_cost: float = 0.0
     actual_cost: Optional[float] = None
-    approved_budget: float = 3.5
+    approved_budget: float = 5.0
     dataset_hash: Optional[str] = Field(default=None, index=True)
     error_code: Optional[str] = None
     error_message: Optional[str] = None
@@ -271,6 +271,76 @@ class TrendDailyMembership(SQLModel, table=True):
     membership_type: str = Field(index=True)  # warm_to_hot_stock | warm_to_hot_etf | holding | market | sector
     tm_id: int = Field(index=True)
     metadata_json: dict = Field(default_factory=dict, sa_column=Column(JSON))
+
+
+class IndustryCatalogEntry(SQLModel, table=True):
+    """趋势动物 A 股根节点下的稳定行业目录缓存。"""
+    __tablename__ = "industry_catalog_entry"
+
+    tm_id: int = Field(primary_key=True)
+    root_tm_id: int = Field(index=True)
+    name: str = Field(index=True)
+    asset: Optional[str] = None
+    active: bool = Field(default=True, index=True)
+    first_seen_date: str = Field(index=True)
+    last_seen_date: str = Field(index=True)
+    last_refreshed_date: str = Field(index=True)
+    wind_code: Optional[str] = Field(default=None, index=True)
+    wind_name: Optional[str] = None
+    wind_mapping_status: str = Field(default="unmapped", index=True)
+    wind_mapping_error: Optional[str] = None
+    wind_mapping_at: Optional[datetime] = None
+    raw_payload: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class IndustryCatalogState(SQLModel, table=True):
+    """行业目录计数探针与完整刷新状态；通常只有 A 股根节点一行。"""
+    __tablename__ = "industry_catalog_state"
+
+    root_tm_id: int = Field(primary_key=True)
+    constituent_count: int
+    last_count_date: str = Field(index=True)
+    last_full_refresh_date: Optional[str] = Field(default=None, index=True)
+    directory_hash: Optional[str] = Field(default=None, index=True)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class IndustryHeatSnapshot(SQLModel, table=True):
+    """行业热度的本地派生结果与可降级 Wind 验证证据。"""
+    __tablename__ = "industry_heat_snapshot"
+    __table_args__ = (
+        UniqueConstraint("dataset_id", "industry_tm_id", name="ux_industry_heat_dataset_tm"),
+    )
+
+    heat_id: Optional[int] = Field(default=None, primary_key=True)
+    dataset_id: str = Field(foreign_key="dailydataset.dataset_id", index=True)
+    trade_date: str = Field(index=True)
+    industry_tm_id: int = Field(index=True)
+    industry_name: str = Field(index=True)
+    temperature_curr: Optional[str] = None
+    strength_curr: Optional[float] = None
+    strength_change: Optional[str] = None
+    phase_curr: Optional[str] = None
+    warming_streak: int = 0
+    hot_duration_days: int = 0
+    strength_slope_5d: Optional[float] = None
+    warm_to_hot_count: int = 0
+    trend_score: float = 0.0
+    trend_rank: int = Field(default=0, index=True)
+    trend_state: str = Field(default="insufficient", index=True)
+    trend_evidence: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    wind_status: str = Field(default="not_requested", index=True)
+    wind_score: Optional[float] = None
+    wind_coverage: float = 0.0
+    wind_metrics: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    wind_error: Optional[str] = None
+    wind_response_hash: Optional[str] = Field(default=None, index=True)
+    wind_verified_at: Optional[datetime] = None
+    mainline_score: float = 0.0
+    mainline_state: str = Field(default="candidate", index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
 class TushareDailyFact(SQLModel, table=True):
@@ -490,6 +560,142 @@ class EmailDelivery(SQLModel, table=True):
     error: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     sent_at: Optional[datetime] = None
+
+
+class OkxInstrument(SQLModel, table=True):
+    """Current OKX instrument metadata used for deterministic classification."""
+
+    inst_id: str = Field(primary_key=True)
+    inst_type: str = Field(index=True)
+    inst_family: Optional[str] = Field(default=None, index=True)
+    underlying: Optional[str] = Field(default=None, index=True)
+    base_ccy: Optional[str] = None
+    quote_ccy: Optional[str] = None
+    settle_ccy: Optional[str] = None
+    contract_value_ccy: Optional[str] = None
+    category: Optional[str] = Field(default=None, index=True)
+    rule_type: Optional[str] = Field(default=None, index=True)
+    state: Optional[str] = Field(default=None, index=True)
+    lot_size: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    tick_size: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    product_kind: str = Field(default="unknown", index=True)
+    underlying_symbol: Optional[str] = Field(default=None, index=True)
+    raw: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    updated_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class OkxMonitorSync(SQLModel, table=True):
+    sync_id: str = Field(primary_key=True)
+    status: str = Field(default="running", index=True)
+    started_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    completed_at: Optional[datetime] = Field(default=None, index=True)
+    position_count: int = 0
+    protection_count: int = 0
+    balance_count: int = 0
+    raw_hash: Optional[str] = None
+    error: Optional[str] = None
+
+
+class OkxPositionSnapshot(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("sync_id", "position_key"),)
+    snapshot_id: Optional[int] = Field(default=None, primary_key=True)
+    sync_id: str = Field(foreign_key="okxmonitorsync.sync_id", index=True)
+    captured_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    position_key: str = Field(index=True)
+    inst_id: str = Field(index=True)
+    inst_type: str = Field(index=True)
+    product_kind: str = Field(index=True)
+    underlying_symbol: Optional[str] = Field(default=None, index=True)
+    side: str = Field(index=True)
+    quantity: Decimal = Field(sa_column=Column(Numeric(30, 12), nullable=False))
+    available_quantity: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    avg_price: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    mark_price: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    last_price: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    liquidation_price: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    leverage: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(20, 8)))
+    unrealized_pnl: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    is_cash: bool = Field(default=False, index=True)
+    raw: dict = Field(default_factory=dict, sa_column=Column(JSON))
+
+
+class OkxProtectionOrderSnapshot(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("sync_id", "order_key"),)
+    snapshot_id: Optional[int] = Field(default=None, primary_key=True)
+    sync_id: str = Field(foreign_key="okxmonitorsync.sync_id", index=True)
+    captured_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    order_key: str = Field(index=True)
+    position_key: Optional[str] = Field(default=None, index=True)
+    inst_id: str = Field(index=True)
+    order_id: Optional[str] = Field(default=None, index=True)
+    algo_id: Optional[str] = Field(default=None, index=True)
+    order_type: str = Field(index=True)
+    side: str = Field(index=True)
+    quantity: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    trigger_price: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    trigger_price_type: Optional[str] = Field(default=None, index=True)
+    status: str = Field(index=True)
+    reduce_only: bool = False
+    close_fraction: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(20, 8)))
+    raw: dict = Field(default_factory=dict, sa_column=Column(JSON))
+
+
+class OkxPositionPolicy(SQLModel, table=True):
+    position_key: str = Field(primary_key=True)
+    mode: str = Field(default="manual", index=True)  # auto_ema10 | manual
+    ema_period: int = 10
+    manual_stop: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    manual_reason: Optional[str] = None
+    last_auto_stop: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    effective_stop: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    effective_source: Optional[str] = Field(default=None, index=True)
+    last_completed_session: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class OkxPositionState(SQLModel, table=True):
+    position_key: str = Field(primary_key=True)
+    state: str = Field(default="active", index=True)
+    active_quantity: Decimal = Field(default=Decimal("0"), sa_column=Column(Numeric(30, 12)))
+    previous_quantity: Decimal = Field(default=Decimal("0"), sa_column=Column(Numeric(30, 12)))
+    product_day: Optional[str] = Field(default=None, index=True)
+    cooldown_until: Optional[datetime] = Field(default=None, index=True)
+    reentry_frozen_line: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(30, 12)))
+    reentry_attempts: int = 0
+    consecutive_confirmed_bars: int = 0
+    last_bar_at: Optional[datetime] = None
+    last_seen_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    details: dict = Field(default_factory=dict, sa_column=Column(JSON))
+
+
+class OkxMonitorEvent(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("fingerprint"),)
+    event_id: Optional[int] = Field(default=None, primary_key=True)
+    position_key: Optional[str] = Field(default=None, index=True)
+    event_type: str = Field(index=True)
+    severity: str = Field(index=True)
+    fingerprint: str = Field(index=True)
+    status: str = Field(default="active", index=True)
+    first_seen_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    last_seen_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    resolved_at: Optional[datetime] = Field(default=None, index=True)
+    last_email_at: Optional[datetime] = None
+    email_count: int = 0
+    details: dict = Field(default_factory=dict, sa_column=Column(JSON))
+
+
+class OkxMonitorHeartbeat(SQLModel, table=True):
+    heartbeat_id: str = Field(default="main", primary_key=True)
+    enabled: bool = False
+    shadow_mode: bool = True
+    status: str = Field(default="starting", index=True)
+    last_tick_at: Optional[datetime] = Field(default=None, index=True)
+    last_sync_at: Optional[datetime] = Field(default=None, index=True)
+    last_price_at: Optional[datetime] = Field(default=None, index=True)
+    last_error_at: Optional[datetime] = None
+    error: Optional[str] = None
+    worker_version: str = "v1"
+    details: dict = Field(default_factory=dict, sa_column=Column(JSON))
 
 
 class SignalSnapshot(SQLModel, table=True):
@@ -1237,3 +1443,202 @@ class UsExitDecision(SQLModel, table=True):
     intended_execution_date: str = Field(index=True)
     evidence_json: dict = Field(default_factory=dict, sa_column=Column(JSON))
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ── 美股右侧资产账簿（研究页；不与美股手工执行台共享规则）──────────────────
+
+class UsRightSideRun(SQLModel, table=True):
+    """一个美股数据日的覆盖、扫描、增强和费用状态。"""
+    __tablename__ = "us_right_side_run"
+    __table_args__ = (
+        UniqueConstraint(
+            "as_of_date", "scope", "universe_sha256", "screen_fields_hash",
+            name="ux_us_right_side_run_cache",
+        ),
+    )
+
+    run_id: str = Field(primary_key=True)
+    as_of_date: str = Field(index=True)
+    membership_as_of_date: str = Field(index=True)
+    upstream_update_dt: Optional[str] = Field(default=None, index=True)
+    scope: str = Field(index=True)
+    rules_version: str = Field(index=True)
+    status: str = Field(default="pending", index=True)
+    universe_path: str
+    universe_sha256: str = Field(index=True)
+    screen_fields: list = Field(default_factory=list, sa_column=Column(JSON))
+    screen_fields_hash: str = Field(index=True)
+    age_fields: list = Field(default_factory=list, sa_column=Column(JSON))
+    age_fields_hash: str = Field(default="", index=True)
+    strength_fields: list = Field(default_factory=list, sa_column=Column(JSON))
+    strength_fields_hash: str = Field(default="", index=True)
+    standard_fields: list = Field(default_factory=list, sa_column=Column(JSON))
+    standard_fields_hash: str = Field(index=True)
+    industry_fields: list = Field(default_factory=list, sa_column=Column(JSON))
+    industry_fields_hash: str = Field(index=True)
+    deep_fields: list = Field(default_factory=list, sa_column=Column(JSON))
+    deep_fields_hash: str = Field(index=True)
+    estimated_screen_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    approved_screen_budget_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    actual_screen_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    estimated_age_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    approved_age_budget_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    actual_age_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    estimated_strength_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    approved_strength_budget_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    actual_strength_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    estimated_standard_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    approved_standard_budget_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    actual_standard_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    estimated_industry_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    approved_industry_budget_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    actual_industry_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    estimated_deep_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    approved_deep_budget_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    actual_deep_cost_cny: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    universe_count: int = 0
+    scanned_count: int = 0
+    right_side_count: int = 0
+    unknown_count: int = 0
+    age_covered_count: int = 0
+    strength_covered_count: int = 0
+    strength_target_count: int = 0
+    strength_max_days: int = Field(default=30, index=True)
+    standard_covered_count: int = 0
+    standard_target_count: int = 0
+    standard_max_days: Optional[int] = Field(default=None, index=True)
+    standard_top_n: int = Field(default=100, index=True)
+    industry_count: int = 0
+    industry_covered_count: int = 0
+    deep_covered_count: int = 0
+    age_ready: bool = Field(default=False, index=True)
+    strength_ready: bool = Field(default=False, index=True)
+    standard_ready: bool = Field(default=False, index=True)
+    industry_ready: bool = Field(default=False, index=True)
+    deep_ready: bool = Field(default=False, index=True)
+    cache_hit: bool = False
+    progress_json: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    cost_breakdown_json: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    manifest_path: Optional[str] = None
+    manifest_sha256: Optional[str] = Field(default=None, index=True)
+    lease_owner: Optional[str] = Field(default=None, index=True)
+    lease_expires_at: Optional[datetime] = Field(default=None, index=True)
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    completed_at: Optional[datetime] = None
+
+
+class UsRightSideAssetSnapshot(SQLModel, table=True):
+    """右侧个股的归一化查询字段；原始响应仅通过文件引用保存。"""
+    __tablename__ = "us_right_side_asset_snapshot"
+    __table_args__ = (
+        UniqueConstraint("run_id", "tm_id", name="ux_us_right_side_asset_run_tm"),
+    )
+
+    snapshot_id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(foreign_key="us_right_side_run.run_id", index=True)
+    tm_id: int = Field(index=True)
+    ticker_symbol: str = Field(index=True)
+    ticker_name: Optional[str] = Field(default=None, index=True)
+    asset: str = Field(default="美股", index=True)
+    currency_default: Optional[str] = None
+    as_of_date: str = Field(index=True)
+    is_right_side: bool = Field(default=True, index=True)
+    tradable_flag: Optional[bool] = Field(default=None, index=True)
+    price_index: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(24, 8)))
+    market_cap: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(24, 8)))
+    amount_1d: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(24, 8)))
+    temperature_prev: Optional[str] = Field(default=None, index=True)
+    temperature_curr: Optional[str] = Field(default=None, index=True)
+    days_since_trend_entry: Optional[int] = Field(default=None, index=True)
+    gain_since_trend_entry: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    phase_curr: Optional[str] = Field(default=None, index=True)
+    strength_local_curr: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    strength_local_change: Optional[str] = None
+    industry_tm_id: Optional[int] = Field(default=None, index=True)
+    industry_name: Optional[str] = Field(default=None, index=True)
+    danger_flag: Optional[bool] = Field(default=None, index=True)
+    boiling_flag: Optional[bool] = Field(default=None, index=True)
+    champagne_flag: Optional[bool] = Field(default=None, index=True)
+    risk_flag_count: Optional[int] = Field(default=None, index=True)
+    ticker_labels: list = Field(default_factory=list, sa_column=Column(JSON))
+    heat_score_7d: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(20, 8)))
+    return_1m: Optional[Decimal] = Field(default=None, sa_column=Column(Numeric(20, 8)))
+    field_states_json: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    raw_archive_ref: Optional[str] = None
+    raw_sha256: Optional[str] = Field(default=None, index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class UsRightSideIndustrySnapshot(SQLModel, table=True):
+    """同一数据日、去重行业的趋势环境。"""
+    __tablename__ = "us_right_side_industry_snapshot"
+    __table_args__ = (
+        UniqueConstraint("run_id", "industry_tm_id", name="ux_us_right_side_industry_run_tm"),
+    )
+
+    snapshot_id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(foreign_key="us_right_side_run.run_id", index=True)
+    industry_tm_id: int = Field(index=True)
+    industry_name: Optional[str] = Field(default=None, index=True)
+    as_of_date: str = Field(index=True)
+    is_right_side: Optional[bool] = Field(default=None, index=True)
+    temperature_curr: Optional[str] = Field(default=None, index=True)
+    strength_local_curr: Optional[Decimal] = Field(
+        default=None, sa_column=Column(Numeric(20, 8)))
+    phase_curr: Optional[str] = Field(default=None, index=True)
+    field_states_json: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    source_method: str = Field(default="industry_tm_id_snapshot")
+    raw_archive_ref: Optional[str] = None
+    raw_sha256: Optional[str] = Field(default=None, index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ── 跨市场决定事件台账（只追加；纠错也写新事件）────────────────────────────
+
+class DecisionEvent(SQLModel, table=True):
+    """不可变的决定审计事件，不承载或改写任何交易规则。"""
+    __tablename__ = "decision_event"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="ux_decision_event_idempotency_key"),
+    )
+
+    event_id: str = Field(primary_key=True)
+    idempotency_key: str = Field(index=True)
+    trade_date: str = Field(index=True)
+    market: str = Field(index=True)
+    event_type: str = Field(index=True)
+    instrument_id: Optional[str] = Field(default=None, index=True)
+    plan_id: Optional[str] = Field(default=None, index=True)
+    candidate_id: Optional[str] = Field(default=None, index=True)
+    reason_code: Optional[str] = Field(default=None, index=True)
+    note: Optional[str] = None
+    discipline_version: Optional[str] = None
+    dataset_id: Optional[str] = Field(default=None, index=True)
+    facts_hash: Optional[str] = Field(default=None, index=True)
+    payload_json: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)

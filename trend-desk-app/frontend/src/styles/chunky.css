@@ -4,7 +4,7 @@
 
 /* ── chunky design tokens (mirrors docs/design/ui-skeleton-chunky-v3-responsive.html) ── */
 :root {
-  --bg: #faf7e8;
+  --bg: #f1e8d6;
   --ink: #1f2937;
   --primary: #fcd34d;
   --ok: #86efac;
@@ -20,14 +20,24 @@
 
 body {
   margin: 0;
-  background: var(--bg);
-  background-image: radial-gradient(circle, #d4cfb8 1.4px, transparent 1.4px);
-  background-size: 22px 22px;
+  min-height: 100vh;
+  background-color: var(--bg);
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(111, 91, 67, .035) 0,
+    rgba(111, 91, 67, .035) 1px,
+    transparent 1px,
+    transparent 29px
+  );
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
   color: var(--ink);
 }
 
-.app-frame { padding: 14px; }
+.app-frame {
+  min-height: 100vh;
+  padding: 14px;
+  background: transparent;
+}
 
 @media (max-width: 560px) {
   .app-frame { padding: 0; }
@@ -44,10 +54,11 @@ body {
   display: grid;
   gap: 14px;
   padding: 26px;
-  border: 4px solid var(--ink);
-  border-radius: 14px;
-  background: var(--primary);
-  box-shadow: 9px 9px 0 var(--ink);
+  border: 1px solid #bdb2a0;
+  border-top: 4px solid #2d2d29;
+  border-radius: 0;
+  background: #fbf7ec;
+  box-shadow: 0 14px 36px rgba(62, 52, 40, .12);
 }
 .access-card small {
   font: 900 10px ui-monospace, "SF Mono", Menlo, monospace;

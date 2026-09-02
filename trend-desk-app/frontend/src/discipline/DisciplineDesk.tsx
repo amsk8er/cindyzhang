@@ -11,6 +11,7 @@ import {
   previewDisciplineOcrFallback,
   confirmExecutionOcr, confirmNoExecution, rollForwardLedger,
   runAutomationNow, sendAutomationTestEmail, updateFeeSchedule, getUsManualCapabilities,
+  getUsRightSideCapabilities, getOkxMonitorCapabilities,
   type BrokerImportPreview, type DailyDatasetStatus, type DisciplineCandidate,
   type DisciplineEvidence, type DisciplinePlan, type DisciplinePlanItem,
   type DisciplineVersion, type Position,
@@ -18,6 +19,12 @@ import {
 import "./discipline.css";
 import UsManualDesk from "./UsManualDesk";
 import UsManualDataAudit from "./UsManualDataAudit";
+import IndustryHeatPage from "./IndustryHeatPage";
+import UsRightSidePage from "./UsRightSidePage";
+import DecisionTimeline from "./DecisionTimeline";
+import MarketEvidenceSummary from "./MarketEvidenceSummary";
+import UsRiskCalculator from "./UsRiskCalculator";
+import OkxHoldingsPage from "./OkxHoldingsPage";
 
 const VISION_BACKEND_KEY = "td-vision-backend";
 const backendLabel: Record<string, string> = {
@@ -28,7 +35,7 @@ const backendLabel: Record<string, string> = {
   openai_compatible: "OpenAI 兼容视觉 API",
 };
 
-type Page = "desk" | "us" | "review" | "data";
+type Page = "desk" | "industry" | "us" | "okx" | "us-right-side" | "calculator" | "review" | "data";
 type CandidateGroup = "watch" | "shadow" | "rejected";
 type DrawerPayload =
   | { kind: "action"; item: DisciplinePlanItem; candidate?: DisciplineCandidate }
@@ -36,10 +43,24 @@ type DrawerPayload =
 
 const pages: { id: Page; label: string; mark: string }[] = [
   { id: "desk", label: "A股交易台", mark: "01" },
-  { id: "us", label: "美股手工", mark: "02" },
-  { id: "review", label: "复盘", mark: "03" },
-  { id: "data", label: "数据与规则", mark: "04" },
+  { id: "industry", label: "行业主线", mark: "02" },
+  { id: "us", label: "美股手工", mark: "03" },
+  { id: "okx", label: "OKX持仓", mark: "04" },
+  { id: "us-right-side", label: "美股右侧", mark: "05" },
+  { id: "calculator", label: "仓位计算器", mark: "06" },
+  { id: "review", label: "复盘", mark: "07" },
+  { id: "data", label: "数据与规则", mark: "08" },
 ];
+const pageIds = new Set<Page>(pages.map(item => item.id));
+
+function initialPage(): Page {
+  if (typeof window === "undefined") return "desk";
+  const params = new URLSearchParams(window.location.search);
+  const requested = params.get("page") as Page | null;
+  if (requested && pageIds.has(requested)) return requested;
+  if (params.has("sort_by") || params.has("us_sort")) return "us-right-side";
+  return "desk";
+}
 
 const sideLabel: Record<string, string> = {
   sell_all: "全部清仓", reduce: "分批止盈", buy: "可以买入",
@@ -63,28 +84,44 @@ export default function DisciplineDesk({
   onOpenSwing: () => void;
 }) {
   const qc = useQueryClient();
-  const [page, setPage] = useState<Page>("desk");
+  const [page, setPage] = useState<Page>(initialPage);
   const [planId, setPlanId] = useState("");
   const [drawer, setDrawer] = useState<DrawerPayload | null>(null);
   const [preview, setPreview] = useState<BrokerImportPreview | null>(null);
   const usCapabilitiesQ = useQuery({
     queryKey: ["us-manual-capabilities"], queryFn: getUsManualCapabilities, retry: false,
   });
-  const isUsPage = page === "us";
+  const usRightSideCapabilitiesQ = useQuery({
+    queryKey: ["us-right-side-capabilities"], queryFn: getUsRightSideCapabilities, retry: false,
+  });
+  const okxCapabilitiesQ = useQuery({
+    queryKey: ["okx-monitor-capabilities"], queryFn: getOkxMonitorCapabilities, retry: false,
+  });
+  const isIndependentPage = page === "us" || page === "okx" || page === "us-right-side" || page === "calculator";
+  useEffect(() => {
+    if (page === "us" && usCapabilitiesQ.data && !usCapabilitiesQ.data.enabled) setPage("desk");
+    if (page === "us-right-side" && usRightSideCapabilitiesQ.data && !usRightSideCapabilitiesQ.data.enabled) setPage("desk");
+  }, [page, usCapabilitiesQ.data, usRightSideCapabilitiesQ.data]);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (page === "desk") url.searchParams.delete("page");
+    else url.searchParams.set("page", page);
+    window.history.replaceState(null, "", url);
+  }, [page]);
   const dataQ = useQuery({
     queryKey: ["discipline-data-today"], queryFn: getDisciplineTodayData,
-    enabled: !isUsPage,
+    enabled: !isIndependentPage,
     refetchInterval: q => ["checking", "fetching", "waiting_retry"].includes(q.state.data?.status ?? "") ? 30_000 : false,
   });
-  const plans = useQuery({ queryKey: ["discipline-plans"], queryFn: getDisciplinePlans, enabled: !isUsPage });
+  const plans = useQuery({ queryKey: ["discipline-plans"], queryFn: getDisciplinePlans, enabled: !isIndependentPage });
   useEffect(() => {
     if (!planId && plans.data?.[0]?.plan_id) setPlanId(plans.data[0].plan_id);
   }, [planId, plans.data]);
   const planQ = useQuery({
-    queryKey: ["discipline-plan", planId], queryFn: () => getDisciplinePlan(planId), enabled: !!planId && !isUsPage,
+    queryKey: ["discipline-plan", planId], queryFn: () => getDisciplinePlan(planId), enabled: !!planId && !isIndependentPage,
   });
   const plan = planQ.data ?? null;
-  const versionQ = useQuery({ queryKey: ["discipline-version"], queryFn: getDisciplineVersion, enabled: !isUsPage });
+  const versionQ = useQuery({ queryKey: ["discipline-version"], queryFn: getDisciplineVersion, enabled: !isIndependentPage });
   const reviewQ = useQuery({
     queryKey: ["discipline-review", planId], queryFn: () => getDisciplineReview(planId),
     enabled: !!planId && page === "review", retry: false,
@@ -102,11 +139,15 @@ export default function DisciplineDesk({
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["discipline-plan", planId] });
       qc.invalidateQueries({ queryKey: ["discipline-review", planId] });
+      qc.invalidateQueries({ queryKey: ["decision-events", planId] });
     },
   });
   const makeReview = useMutation({
     mutationFn: () => generateDisciplineReview(planId),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["discipline-review", planId] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["discipline-review", planId] });
+      qc.invalidateQueries({ queryKey: ["decision-events", planId] });
+    },
   });
   const manualCollect = useMutation({
     mutationFn: checkDisciplineTodayData,
@@ -126,7 +167,12 @@ export default function DisciplineDesk({
         <span className="brand-mark">TD</span>
         <div><b>Trend Desk</b><small>纪律先于观点</small></div>
       </div>
-      <nav>{pages.filter(item => item.id !== "us" || usCapabilitiesQ.data?.enabled).map(item => <button
+      <nav>{pages.filter(item => {
+        if (item.id === "us") return usCapabilitiesQ.data?.enabled;
+        if (item.id === "us-right-side") return usRightSideCapabilitiesQ.data?.enabled;
+        if (item.id === "okx") return okxCapabilitiesQ.data?.read_only;
+        return true;
+      }).map(item => <button
         key={item.id}
         data-testid={`nav-${item.id}`}
         className={page === item.id ? "active" : ""}
@@ -140,7 +186,7 @@ export default function DisciplineDesk({
       </div>
     </aside>
     <main className="discipline-main">
-      {!isUsPage && <header className="discipline-topbar">
+      {!isIndependentPage && <header className="discipline-topbar">
         <div className="date-strip">
           <b>信号日</b><span className="mono">{plan?.signal_date ?? dataQ.data?.trade_date ?? "—"}</span>
           <b>执行日</b><span className="mono">{plan?.execute_date ?? "等待生成"}</span>
@@ -173,8 +219,12 @@ export default function DisciplineDesk({
           </span>
         </div>
       </header>}
-      {!isUsPage && manualCollect.isError && <ErrorLine error={manualCollect.error as Error} />}
+      {!isIndependentPage && manualCollect.isError && <ErrorLine error={manualCollect.error as Error} />}
       {page === "us" && <UsManualDesk />}
+      {page === "okx" && <OkxHoldingsPage />}
+      {page === "us-right-side" && <UsRightSidePage />}
+      {page === "calculator" && <UsRiskCalculator />}
+      {page === "industry" && <IndustryHeatPage />}
       {page === "desk" && <TradingDesk
         dataset={dataQ.data}
         plan={plan}
@@ -243,6 +293,8 @@ function TradingDesk({
       <ContextCard label="可用现金" value={account ? `¥${formatCompact(account.cash)}` : "待确认"} note={account ? `净值 ¥${formatCompact(account.nav)}` : "先更新券商账户"} tone="lime" />
       <ContextCard label="行动数量" value={String(items.filter(item => item.side !== "hold").length)} note={`另有 ${counts.hold ?? 0} 项继续持有`} tone="orange" />
     </div>
+
+    <MarketEvidenceSummary tradeDate={dataset?.trade_date ?? plan?.signal_date} />
 
     <div className="action-workbench">
       <section className="desk-panel action-ledger">
@@ -715,6 +767,7 @@ function Review({ plan, preview, upload, confirm, makeReview, reviewQ }: any) {
       {(upload.isError || confirm.isError || makeReview.isError) && <ErrorLine error={(upload.error ?? confirm.error ?? makeReview.error) as Error} />}
     </section>
     {reviewQ.data && <div className="review-results"><article><label>交易结果</label><b>{reviewQ.data.trade_result}</b></article><article><label>纪律结果</label><b>{reviewQ.data.discipline_result}</b></article><article><label>数据问题</label><b>{reviewQ.data.data_issues.length}</b></article></div>}
+    <DecisionTimeline plan={plan} />
   </section>;
 }
 

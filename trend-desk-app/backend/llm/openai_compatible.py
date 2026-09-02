@@ -6,6 +6,7 @@ the key.
 """
 
 import base64
+import json
 import mimetypes
 import os
 import time
@@ -79,6 +80,17 @@ class OpenAICompatibleClient(LLMClient):
             messages.append({"role": "system", "content": req.system})
         messages.append({"role": "user", "content": content})
         payload = {"model": self.model, "messages": messages, "max_tokens": 4096}
+        if self.model.startswith("gemini-"):
+            # Gemini 3 thinking cannot be disabled.  Without an explicit low
+            # effort, dense OCR can spend long enough thinking that an
+            # OpenAI-compatible gateway returns 524 before sending a body.
+            # Streaming sends early SSE events and keeps the gateway connection
+            # alive while the model completes the transcription.
+            payload.update({
+                "reasoning_effort": "low",
+                "response_format": {"type": "json_object"},
+                "stream": True,
+            })
         if self.model == AI_BUILDER_VISION_MODEL:
             # Kimi K2.5 defaults to thinking mode.  On dense screenshots its
             # reasoning can consume the whole completion budget and leave the
@@ -91,6 +103,47 @@ class OpenAICompatibleClient(LLMClient):
                 "response_format": {"type": "json_object"},
             })
         return payload
+
+    @staticmethod
+    def _content_text(content) -> str:
+        if isinstance(content, list):
+            return "".join(
+                str(part.get("text", "")) for part in content
+                if isinstance(part, dict) and part.get("type") in {None, "text"}
+            )
+        return str(content or "")
+
+    async def _stream_completion(self, client: httpx.AsyncClient, req: LLMRequest) -> tuple[str, dict]:
+        parts: list[str] = []
+        metadata: dict = {}
+        async with client.stream(
+            "POST",
+            f"{self.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json=self._payload(req),
+            timeout=req.timeout_s,
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except ValueError as exc:
+                    raise RuntimeError("OpenAI 兼容视觉接口返回了无效的流式数据") from exc
+                metadata.setdefault("id", chunk.get("id"))
+                metadata.setdefault("model", chunk.get("model"))
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                text = self._content_text(delta.get("content"))
+                if text:
+                    parts.append(text)
+        return "".join(parts), metadata
 
     async def complete(self, req: LLMRequest) -> LLMResponse:
         missing = [
@@ -106,32 +159,32 @@ class OpenAICompatibleClient(LLMClient):
         client = self._client or httpx.AsyncClient()
         t0 = time.time()
         try:
-            response = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json=self._payload(req),
-                timeout=req.timeout_s,
-            )
-            response.raise_for_status()
-            raw = response.json()
+            if self.model.startswith("gemini-"):
+                text, raw_meta = await self._stream_completion(client, req)
+            else:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json=self._payload(req),
+                    timeout=req.timeout_s,
+                )
+                response.raise_for_status()
+                raw = response.json()
+                try:
+                    content = raw["choices"][0]["message"]["content"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise RuntimeError(
+                        "OpenAI 兼容视觉接口返回结构不含 choices[0].message.content"
+                    ) from exc
+                text = self._content_text(content)
+                raw_meta = {"id": raw.get("id"), "model": raw.get("model")}
         finally:
             if owns_client:
                 await client.aclose()
-        try:
-            content = raw["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("OpenAI 兼容视觉接口返回结构不含 choices[0].message.content") from exc
-        if isinstance(content, list):
-            text = "".join(
-                str(part.get("text", "")) for part in content
-                if isinstance(part, dict) and part.get("type") in {None, "text"}
-            )
-        else:
-            text = str(content or "")
         if not text.strip():
             raise RuntimeError("OpenAI 兼容视觉接口返回空内容")
         return LLMResponse(
             text=text,
-            raw={"id": raw.get("id"), "model": raw.get("model")},
+            raw=raw_meta,
             elapsed_ms=int((time.time() - t0) * 1000),
         )

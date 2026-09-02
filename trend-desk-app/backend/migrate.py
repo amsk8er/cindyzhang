@@ -55,6 +55,15 @@ _EXPECTED = {
                      "next_retry_at": "DATETIME"},
     # 强度周变化只作为候选与持仓观察项，不参与硬筛选、排序或离场。
     "trenddailysnapshot": {"strength_change": "VARCHAR"},
+    # 本地 Wind Skill 适配：行业代码映射落在稳定目录缓存，避免每天重复
+    # 调用 get_index_basicinfo；旧 SQLite 库通过 ensure_columns 增量补齐。
+    "industry_catalog_entry": {
+        "wind_code": "VARCHAR",
+        "wind_name": "VARCHAR",
+        "wind_mapping_status": "VARCHAR",
+        "wind_mapping_error": "VARCHAR",
+        "wind_mapping_at": "DATETIME",
+    },
     "us_daily_run": {
         "estimated_total_cost_cny": "NUMERIC(20, 8)",
         "actual_total_cost_cny": "NUMERIC(20, 8)",
@@ -84,6 +93,27 @@ _EXPECTED = {
         "benchmark_family_id": "VARCHAR",
         "exposure_key": "VARCHAR",
         "benchmark_status": "VARCHAR",
+    },
+    "us_right_side_run": {
+        "age_fields": "JSON",
+        "age_fields_hash": "VARCHAR",
+        "estimated_age_cost_cny": "NUMERIC(20, 8)",
+        "approved_age_budget_cny": "NUMERIC(20, 8)",
+        "actual_age_cost_cny": "NUMERIC(20, 8)",
+        "age_covered_count": "INTEGER",
+        "standard_target_count": "INTEGER",
+        "standard_max_days": "INTEGER",
+        "age_ready": "BOOLEAN",
+        "strength_fields": "JSON",
+        "strength_fields_hash": "VARCHAR",
+        "estimated_strength_cost_cny": "NUMERIC(20, 8)",
+        "approved_strength_budget_cny": "NUMERIC(20, 8)",
+        "actual_strength_cost_cny": "NUMERIC(20, 8)",
+        "strength_covered_count": "INTEGER",
+        "strength_target_count": "INTEGER",
+        "strength_max_days": "INTEGER",
+        "standard_top_n": "INTEGER",
+        "strength_ready": "BOOLEAN",
     },
     "us_manual_plan_item": {
         "stop_suggestion_id": "VARCHAR",
@@ -246,6 +276,10 @@ def ensure_columns(engine) -> list[str]:
         if "holdingtemp.data_source" in added:
             s.exec(text(  # type: ignore[call-arg]
                 "UPDATE holdingtemp SET data_source = 'ocr' WHERE data_source IS NULL"))
+        if "industry_catalog_entry.wind_mapping_status" in added:
+            s.exec(text(  # type: ignore[call-arg]
+                "UPDATE industry_catalog_entry SET wind_mapping_status = 'unmapped' "
+                "WHERE wind_mapping_status IS NULL"))
         if "position.confirmed" in added:
             s.exec(text(  # type: ignore[call-arg]
                 "UPDATE position SET confirmed = 0 WHERE confirmed IS NULL"))
@@ -290,6 +324,33 @@ def ensure_columns(engine) -> list[str]:
             s.exec(text(  # type: ignore[call-arg]
                 "UPDATE us_candidate_snapshot SET ticker_labels = '[]' "
                 "WHERE ticker_labels IS NULL"))
+        if "us_right_side_run.strength_fields" in added:
+            from backend.us_right_side.contracts import (
+                STANDARD_ASSET_FIELDS, STRENGTH_FIELDS, field_set_hash,
+            )
+            strength_json = '["trendStrengthLocalCurr"]'
+            standard_json = '["industryTmId","trendTemperatureCurr","trendPhaseCurr"]'
+            s.exec(text(  # type: ignore[call-arg]
+                "UPDATE us_right_side_run SET "
+                "strength_fields = :strength_fields, strength_fields_hash = :strength_hash, "
+                "strength_covered_count = COALESCE(strength_covered_count, 0), "
+                "strength_target_count = COALESCE(standard_target_count, 0), "
+                "strength_max_days = COALESCE(standard_max_days, 30), "
+                "standard_top_n = 100, strength_ready = 0 "
+                "WHERE strength_fields IS NULL"), params={
+                    "strength_fields": strength_json,
+                    "strength_hash": field_set_hash(STRENGTH_FIELDS),
+                })
+            s.exec(text(  # type: ignore[call-arg]
+                "UPDATE us_right_side_run SET "
+                "standard_fields = :standard_fields, standard_fields_hash = :standard_hash, "
+                "standard_target_count = 0, estimated_standard_cost_cny = NULL, "
+                "approved_standard_budget_cny = NULL, status = 'awaiting_strength_budget' "
+                "WHERE standard_covered_count = 0 AND standard_ready = 0 AND age_ready = 1"),
+                params={
+                    "standard_fields": standard_json,
+                    "standard_hash": field_set_hash(STANDARD_ASSET_FIELDS),
+                })
         for table in ("us_manual_plan_item", "us_position_lot"):
             marker = f"{table}.stop_evidence_json"
             if marker in added:

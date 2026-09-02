@@ -14,6 +14,7 @@ from backend.web_auth import (
     COOKIE_NAME, SESSION_DAYS, access_key_matches, auth_required,
     create_session, verify_session,
 )
+from backend.api.okx_monitor import router as okx_monitor_router
 
 DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
@@ -172,6 +173,10 @@ from backend.api.swing import router as swing_router  # noqa: E402
 from backend.api.discipline import router as discipline_router  # noqa: E402
 from backend.api.automation import router as automation_router  # noqa: E402
 from backend.api.us_manual import router as us_manual_router  # noqa: E402
+from backend.api.us_right_side import router as us_right_side_router  # noqa: E402
+from backend.api.decision_events import router as decision_events_router  # noqa: E402
+from backend.api.market_evidence import router as market_evidence_router  # noqa: E402
+from backend.api.us_calculator import router as us_calculator_router  # noqa: E402
 app.include_router(routes_router)
 app.include_router(sse_router)
 app.include_router(read_router)
@@ -179,6 +184,11 @@ app.include_router(swing_router)
 app.include_router(discipline_router)
 app.include_router(automation_router)
 app.include_router(us_manual_router)
+app.include_router(us_right_side_router)
+app.include_router(decision_events_router)
+app.include_router(market_evidence_router)
+app.include_router(us_calculator_router)
+app.include_router(okx_monitor_router)
 
 # --- single-port deploy: FastAPI serves the built frontend (spec §12.1) ---
 # Registered AFTER the API routers so /api/* always wins; the SPA catch-all only

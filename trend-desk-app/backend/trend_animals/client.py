@@ -117,5 +117,12 @@ class TrendAnimalsClient:
             fields=",".join(fields),
         )
 
+    def get_trend_plot(self, tm_id: int, *, seq: int = 1, selected: int = 1,
+                       color_id: int = 0, trend_scale: int = 1):
+        return self._get(
+            "getTickerTrendPlot", tmId=tm_id, seq=seq, selected=selected,
+            colorId=color_id, trendScale=trend_scale,
+        )
+
     def get_account_ledger(self):
         return self._get("getAccountBalance", viewLevel="ledger")
